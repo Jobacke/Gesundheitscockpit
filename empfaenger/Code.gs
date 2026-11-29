@@ -26,6 +26,7 @@ const BASE = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databas
 
 function doGet(e) {
   if (!keyOk_(e)) return text_('Kein Zugriff');
+  if (e.parameter.lage) return lageAntwort_(e);   // „Siri, Lage“ – siehe Lage.gs / LAGE.md
   return text_('Gesundheitscockpit-Empfänger läuft.');
 }
 
