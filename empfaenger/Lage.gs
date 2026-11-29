@@ -536,7 +536,9 @@ function lageSprechtext_(lage, jetzt) {
   const s = [];
   const d = lage.datum;
   const gruss = jetzt == null || jetzt < 11 * 60 ? 'Guten Morgen' : jetzt < 18 * 60 ? 'Hallo' : 'Guten Abend';
-  s.push(`${gruss}, ${LAGE.ANREDE}. ${lageDatumText_(d)}.`);
+  // Uhrzeit gleich am Anfang (nur bei der heutigen Lage); „19:36 Uhr“ liest Siri als „neunzehn Uhr sechsunddreißig“
+  const zeit = jetzt != null ? `Es ist ${lageUhr_(lageHHMM_(jetzt))}. ` : '';
+  s.push(`${gruss}, ${LAGE.ANREDE}. ${zeit}${lageDatumText_(d)}.`);
 
   // Dienst
   const di = lage.dienst;
