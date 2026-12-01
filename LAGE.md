@@ -7,7 +7,7 @@ Ein Sprachbefehl, und Siri sagt dir in rund 30 Sekunden alles für den Tag:
 3. **Erholung**: Schlaf, Ruhepuls, HRV und Form (TSB). Die Regeln sind dieselben wie bei der Erholungs-Ampel im Cockpit.
 4. **Wetter** in Neubiberg
 5. **Fahrtag-Ampel** für die Versys
-6. **Service**: Kilometer bis zum nächsten Service aus dem Moppedtagebuch. Bei weniger als 1.000 km (oder Termin in höchstens 30 Tagen) kommt ein Hinweis, bei Überfälligkeit ein „Achtung“.
+6. **Service & HU/AU**: Kilometer bis zum nächsten Service sowie Termin der nächsten HU & AU aus dem Moppedtagebuch. Bei weniger als 1.000 km (oder Service-Termin in höchstens 30 Tagen) bzw. ab 2 Monaten vor HU/AU-Fälligkeit kommt ein Hinweis, bei Überfälligkeit ein „Achtung“.
 
 Beispiel:
 > Hallo, Johannes. Samstag, 28. November. Der Nachtdienst bis 7:06 Uhr liegt hinter dir. Danach frei. Nächster Dienst übermorgen: RT1M, Frühschicht, ab 6:54 Uhr. Training: VO2max 3x3, 54 Minuten bei 245 Watt. Du bist eingeschränkt erholt: 7 Stunden 18 Schlaf, nach Nachtdienst. Die Intensität besser reduzieren. Wetter in Neubiberg: bedeckt, 6 Grad, Regenrisiko 35 Prozent. Fahrtag-Ampel: Gelb. Fahren geht zwischen 14 Uhr und 16:15 Uhr, aber: kalt mit 6 Grad, die Reifen werden kaum warm und Schauerrisiko 35 Prozent.
@@ -24,7 +24,7 @@ Ein neuer Server ist nicht nötig. Die Lage läuft im vorhandenen Apps-Script-Pr
 | Trainingsplan | derselbe Kalender: Ganztagestermine „🚴 Zwift: …“ / „🧘 Ruhetag …“ aus `sync_calendar.py` |
 | Erholung | Firestore `health/{Datum}` (Schlaf, Ruhepuls, HRV, Schnitt der letzten 28 Tage) und `training/{Datum}` (TSB aus Analytics) |
 | Wetter | Open-Meteo, kostenlos und ohne Schlüssel, 30 Minuten zwischengespeichert |
-| Service | Moppedtagebuch-Firestore (Projekt `moppedtagebuch`): `data/technical_data` (`currentKm`, `nextServiceDue`) und die km-Werte aus `service` und `finance`, gleiche Rechnung wie die App |
+| Service & HU/AU | Moppedtagebuch-Firestore (Projekt `moppedtagebuch`): `data/technical_data` (`currentKm`, `nextServiceDue`, `nextHuAu`) und die km-Werte aus `service` und `finance`, gleiche Rechnung wie die App |
 
 ## Einrichtung (ca. 5 Minuten)
 
@@ -81,14 +81,14 @@ Ist das Fenster kürzer als 2 Stunden, ist die Ampel **rot**. Sonst wird das Wet
 | Nebel / Gewitter | Gewitter | Nebel |
 | Schlaf | unter 5 Stunden | Erholung „schlecht“ |
 | Dienst | – | nach Nachtdienst, heute Nachtdienst |
-| Versys | – | Service überfällig |
+| Versys | – | Service oder HU/AU überfällig |
 
 Das Training blockiert keinen Fahrtag, weil Zwift auch abends geht. Bei einer harten Einheit kommt nur ein Hinweis.
 Alle Grenzwerte stehen oben in `Lage.gs` unter `LAGE.FAHRT`. Mit einem **Saisonkennzeichen** trägst du die Monate in `saisonMonate` ein, z. B. `[3,4,5,6,7,8,9,10]`.
 
 ## JSON für das Board
 
-`…&lage=json` liefert alles strukturiert: `dienst`, `plan`, `erholung`, `wetter`, `fahrtag`, `service` und `sprechtext`.
+`…&lage=json` liefert alles strukturiert: `dienst`, `plan`, `erholung`, `wetter`, `fahrtag`, `service`, `huAu` und `sprechtext`.
 
 Die Lage-Kachel im Board (ab Version 2.4.0, `js/lage.js` im Repo App-Dashboard) holt genau diese Daten. Eingerichtet wird sie einmal pro Gerät:
 Kachel **„Lage einrichten“** (oder ⚙) → dieselbe Adresse wie im Kurzbefehl einfügen → **„Testen & Speichern“**. Die Adresse bleibt nur im Browser dieses Geräts gespeichert.

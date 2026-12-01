@@ -15,8 +15,8 @@
  *   Erholung   → Firestore health/{Datum} (Schlaf, Ruhepuls, HRV) + training/{Datum} (TSB aus Analytics),
  *                gleiche Regeln wie die Erholungs-Ampel im Cockpit
  *   Wetter     → Open-Meteo (kostenlos, ohne Schlüssel), 30 Minuten zwischengespeichert
- *   Service    → Moppedtagebuch-Firestore (Projekt „moppedtagebuch“): KM-Stand und nächster Service,
- *                gleiche Rechnung wie die App (Technik-Daten + Service- und Finanz-Einträge)
+ *   Service &  → Moppedtagebuch-Firestore (Projekt „moppedtagebuch“): KM-Stand, nächster Service
+ *   HU/AU        und nächste HU/AU, gleiche Rechnung wie die App (Technik-Daten + Service-/Finanz-Einträge)
  *
  * Einrichtung und Kurzbefehl: siehe LAGE.md
  */
@@ -47,7 +47,13 @@ const LAGE = {
 
 // Moppedtagebuch: liest mit dem Google-Konto dieses Skripts (Inhaber beider Firebase-Projekte).
 // Die Nutzer-UID wird beim ersten Abruf automatisch gesucht und als Skripteigenschaft MOPPED_UID gemerkt.
-const LAGE_MOPPED = { PROJECT_ID: 'moppedtagebuch', WARN_KM: 1000, WARN_TAGE: 30 };
+const LAGE_MOPPED = {
+  PROJECT_ID: 'moppedtagebuch',
+  WARN_KM: 1000,
+  WARN_TAGE: 30,
+  DEFAULT_HU_AU: '04/2027',
+  HU_AU_WARN_MONATE: 2,
+};
 
 const LAGE_DIENST_NAME = { nacht: 'Nachtdienst', spaet: 'Spätdienst', tag: 'Tagdienst', frueh: 'Frühdienst' };
 const LAGE_STUFE = { gruen: 0, gelb: 1, rot: 2 };
@@ -212,8 +218,9 @@ function lageBerechnen_(inp) {
   const erholung = lageErholung_(d, inp.health || {}, inp.training || {}, dienst);
   const wetter = inp.wetter ? lageWetter_(d, inp.wetter) : null;
   const service = inp.mopped ? lageService_(d, inp.mopped) : { stufe: 'unbekannt', fehler: inp.moppedFehler || 'keine Daten' };
-  const fahrtag = lageFahrtag_(d, inp.jetzt, dienst, plan, erholung, wetter, inp.wetterFehler, service);
-  const lage = { datum: d, erstellt: inp.jetzt != null ? lageHHMM_(inp.jetzt) : null, dienst, plan, erholung, wetter, fahrtag, service };
+  const huAu = inp.mopped ? lageHuAu_(d, inp.mopped) : { stufe: 'unbekannt', fehler: inp.moppedFehler || 'keine Daten' };
+  const fahrtag = lageFahrtag_(d, inp.jetzt, dienst, plan, erholung, wetter, inp.wetterFehler, service, huAu);
+  const lage = { datum: d, erstellt: inp.jetzt != null ? lageHHMM_(inp.jetzt) : null, dienst, plan, erholung, wetter, fahrtag, service, huAu };
   lage.sprechtext = lageSprechtext_(lage, inp.jetzt);
   if (wetter) delete wetter._stunden;   // Stundenwerte nur intern für die Ampel
   return lage;
@@ -356,6 +363,50 @@ function lageIsoDatum_(v) {   // „2027-04-01“ oder „1.4.2027“ → „202
   return m ? `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}` : null;
 }
 
+/* ---------- HU & AU (Moppedtagebuch) ---------- */
+
+// Gleiche Rechnung wie computeHuAuStatus im Moppedtagebuch (src/utils/format.js)
+function lageHuAu_(d, m) {
+  const tech = (m && m.tech) || {};
+  const raw = tech.nextHuAu !== undefined ? tech.nextHuAu : LAGE_MOPPED.DEFAULT_HU_AU;
+  const parsed = lageParseHuAu_(raw);
+  if (!parsed) return { monatJahr: null, monatText: null, faelligBis: null, restMonate: null, restTage: null, stufe: 'unbekannt' };
+  const p = d.split('-').map(Number);
+  const restMonate = (parsed.jahr - p[0]) * 12 + (parsed.monat - p[1]);
+  const restTage = Math.round((lageTs_(parsed.faelligBis, 0) - lageTs_(d, 0)) / 1440);
+  let stufe = 'ok';
+  if (restMonate < 0 || restTage < 0) stufe = 'faellig';
+  else if (restMonate <= LAGE_MOPPED.HU_AU_WARN_MONATE) stufe = 'bald';
+  return {
+    monatJahr: parsed.monatJahr,
+    monatText: parsed.monatText,
+    faelligBis: parsed.faelligBis,
+    restMonate,
+    restTage,
+    stufe,
+  };
+}
+function lageParseHuAu_(v) {   // „04/2027“, „2027-04“, „04.2027“, „2027-04-30“ → { jahr, monat, monatJahr, monatText, faelligBis }
+  if (!v) return null;
+  const s = String(v).trim();
+  if (!s) return null;
+  let monat = 0, jahr = 0;
+  let m = s.match(/^(\d{1,2})\s*[/.-]\s*(\d{4})$/);
+  if (m) { monat = Number(m[1]); jahr = Number(m[2]); }
+  else if ((m = s.match(/^(\d{4})[-/.](\d{1,2})(?:[-/.]\d{1,2})?$/))) { jahr = Number(m[1]); monat = Number(m[2]); }
+  else if ((m = s.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})$/))) { monat = Number(m[2]); jahr = Number(m[3]); }
+  if (monat < 1 || monat > 12 || jahr < 2000 || jahr > 2100) return null;
+  const mm = String(monat).padStart(2, '0');
+  const letzterTag = new Date(Date.UTC(jahr, monat, 0)).getUTCDate();
+  return {
+    jahr,
+    monat,
+    monatJahr: `${mm}/${jahr}`,
+    monatText: `${LAGE_MONAT[monat - 1]} ${jahr}`,
+    faelligBis: `${jahr}-${mm}-${String(letzterTag).padStart(2, '0')}`,
+  };
+}
+
 /* ---------- Wetter ---------- */
 
 function lageWetter_(d, w) {
@@ -423,7 +474,7 @@ function lageWetterText_(c) {
 
 /* ---------- Fahrtag-Ampel ---------- */
 
-function lageFahrtag_(d, jetzt, dienst, plan, erholung, wetter, wetterFehler, service) {
+function lageFahrtag_(d, jetzt, dienst, plan, erholung, wetter, wetterFehler, service, huAu) {
   const F = LAGE.FAHRT;
   const gruende = [];
   const add = (stufe, text) => gruende.push({ stufe, text });
@@ -496,8 +547,9 @@ function lageFahrtag_(d, jetzt, dienst, plan, erholung, wetter, wetterFehler, se
   if (dienst.nachNacht) add('gelb', 'nach dem Nachtdienst erst ausschlafen');
   if ((dienst.heute || []).some((x) => x.art === 'nacht')) add('gelb', 'heute Nacht Dienst, rechtzeitig zurück sein');
 
-  // 4) Maschine: überfälliger Service
+  // 4) Maschine: überfälliger Service oder überfällige HU/AU
   if (service && service.stufe === 'faellig') add('gelb', 'der Service ist überfällig');
+  if (huAu && huAu.stufe === 'faellig') add('gelb', 'HU und AU sind überfällig');
 
   // 5) Training: blockiert nicht (Zwift geht auch abends), nur Hinweis
   if (plan.vorhanden && !plan.ruhetag && !(plan.erledigt || []).length && plan.intensiv) add('info', 'harte Einheit im Plan, die Ausfahrt danach entspannt halten');
@@ -622,20 +674,35 @@ function lageSprechtext_(lage, jetzt) {
     s.push(`Fahrtag-Ampel: Rot. ${lageGross_(wichtig.join(' und '))}.`);
   }
 
-  // Service der Versys
+  // Service & HU/AU der Versys
   const sv = lage.service;
+  const hu = lage.huAu;
+  const teileM = [];
   if (sv && sv.stufe !== 'unbekannt') {
-    const teileS = [];
     if (sv.restKm !== null) {
-      if (sv.restKm <= 0) teileS.push(`Achtung: Der Service ist seit ${lageZahl_(-sv.restKm)} Kilometern überfällig.`);
-      else if (sv.restKm <= LAGE_MOPPED.WARN_KM) teileS.push(`Hinweis: Nur noch ${lageZahl_(sv.restKm)} Kilometer bis zum Service, am besten jetzt einen Termin machen.`);
-      else teileS.push(`Bis zum nächsten Service noch ${lageZahl_(sv.restKm)} Kilometer.`);
+      if (sv.restKm <= 0) teileM.push(`Achtung: Der Service ist seit ${lageZahl_(-sv.restKm)} Kilometern überfällig.`);
+      else if (sv.restKm <= LAGE_MOPPED.WARN_KM) teileM.push(`Hinweis: Nur noch ${lageZahl_(sv.restKm)} Kilometer bis zum Service, am besten jetzt einen Termin machen.`);
+      else teileM.push(`Bis zum nächsten Service noch ${lageZahl_(sv.restKm)} Kilometer.`);
     }
     if (sv.restTage !== null && sv.restTage <= LAGE_MOPPED.WARN_TAGE) {
-      teileS.push(sv.restTage < 0 ? `Der Service-Termin ist seit ${-sv.restTage} Tagen fällig.` :
+      teileM.push(sv.restTage < 0 ? `Der Service-Termin ist seit ${-sv.restTage} Tagen fällig.` :
         sv.restTage === 0 ? 'Der Service-Termin ist heute fällig.' : `Der Service-Termin ist in ${sv.restTage} Tagen fällig.`);
     }
-    s.push(teileS.join(' '));
+  }
+  if (hu && hu.stufe !== 'unbekannt') {
+    if (hu.stufe === 'faellig') {
+      const m = Math.abs(hu.restMonate || 0);
+      teileM.push(`Achtung: H U und A U sind seit ${m <= 1 ? 'einem Monat' : m + ' Monaten'} überfällig.`);
+    } else if (hu.restMonate === 0) {
+      teileM.push('Hinweis: H U und A U sind diesen Monat fällig, bitte zeitnah einen Termin machen.');
+    } else if (hu.stufe === 'bald') {
+      teileM.push(`Hinweis: H U und A U sind im ${hu.monatText} fällig, am besten jetzt einen Termin machen.`);
+    } else {
+      teileM.push(`Die nächste H U und A U ist im ${hu.monatText} fällig.`);
+    }
+  }
+  if (teileM.length) {
+    s.push(teileM.join(' '));
   } else if (lage.service && lage.service.fehler && lage.service.fehler !== 'keine Daten') {
     s.push('Das Moppedtagebuch war nicht erreichbar.');
   }
