@@ -340,26 +340,48 @@ async def profil_erkennen(client: BleakClient, hinweis: Optional[str] = None) ->
     raise OSError("Kein bekannter Omron-Bluetooth-Dienst (0xFE4A / Legacy) gefunden.")
 
 
-async def geraet_koppeln(ziel, modell_hinweis: Optional[str] = None, timeout: float = 45.0) -> str:
+async def geraet_koppeln(
+    ziel,
+    benutzer: int = 1,
+    modell_hinweis: Optional[str] = None,
+    timeout: float = 45.0,
+) -> Tuple[str, List[Dict]]:
     """
-    Stellt die einmalige Bluetooth-Kopplung her.
-    Auf macOS löst das Aktivieren der RX-Benachrichtigung bei HEM-7380T direkt den
-    nativen macOS-Kopplungsdialog („Verbinden“) aus.
+    Stellt die einmalige Bluetooth-Kopplung her und liest in derselben Verbindung
+    direkt die gespeicherten Messwerte aus (viele Omron-Geräte wie HEM-7380T
+    speichern das OS-Bonding erst sauber, wenn ein vollständiger Abruf lief).
     """
     async with BleakClient(ziel, timeout=timeout) as client:
         profil = await profil_erkennen(client, modell_hinweis)
-        log.info("Erkanntes Modell: %s", profil.modell.upper())
+        dienste = sorted({s.uuid.lower()[:8] for s in client.services})
+        log.info("Erkanntes Modell: %s (Dienste: %s)", profil.modell.upper(), ", ".join(dienste))
         tx = _OmronTransport(client, profil)
-        if profil.os_bonding_only:
-            # Auf macOS löst start_notify / start_transmission den nativen Kopplungsdialog aus.
-            # Großzügiges Timeout, damit der Nutzer auf „Verbinden“ klicken kann.
-            await tx.start_transmission(timeout=15.0)
-            await tx.end_transmission()
-        else:
+        if not profil.os_bonding_only:
             await tx.pair_legacy()
-            await tx.start_transmission(timeout=5.0)
+
+        # Großzügiges Start-Timeout, damit ein evtl. macOS-Kopplungsdialog bestätigt werden kann
+        await tx.start_transmission(timeout=15.0)
+        ergebnis: List[Dict] = []
+        try:
+            if benutzer in (1, 2) and benutzer <= len(profil.user_start_addresses):
+                indizes = [benutzer - 1]
+            else:
+                indizes = list(range(len(profil.user_start_addresses)))
+
+            for idx in indizes:
+                start_addr = profil.user_start_addresses[idx]
+                anz = profil.records_per_user[idx]
+                raw_all = await tx.read_range(start_addr, anz * profil.record_size)
+                for offset in range(0, len(raw_all), profil.record_size):
+                    rec = parse_record(raw_all[offset : offset + profil.record_size])
+                    if rec is not None:
+                        rec["user"] = idx + 1
+                        ergebnis.append(rec)
+        finally:
             await tx.end_transmission()
-        return profil.modell
+
+    ergebnis.sort(key=lambda r: r["datetime"])
+    return profil.modell, ergebnis
 
 
 async def messungen_auslesen(

@@ -310,10 +310,16 @@ async def befehl_koppeln(args):
         return 1
 
     print(f"  ✓ X7 erkannt: {name or '(ohne Namen)'} ({dev.address})")
-    print("  ▶ Stelle Verbindung her – falls macOS fragt, bitte auf „Verbinden“ / „Koppeln“ klicken …")
+    print("  ▶ Stelle Verbindung her & lese Testdaten – falls macOS fragt, auf „Verbinden“ klicken …")
     await asyncio.sleep(0.4)
+    benutzer = int(einst.get("benutzer", 1))
     try:
-        modell = await geraet_koppeln(dev, modell_hinweis=einst.get("modell"), timeout=45.0)
+        modell, messungen = await geraet_koppeln(
+            dev,
+            benutzer=benutzer,
+            modell_hinweis=einst.get("modell"),
+            timeout=45.0,
+        )
     except Exception as exc:
         if "Code=14" in str(exc) or "Peer removed pairing" in str(exc):
             print("✗ Bluetooth-Kopplung veraltet (macOS Code 14):")
@@ -326,10 +332,17 @@ async def befehl_koppeln(args):
     if name:
         einst["geraetName"] = name
     einst["modell"] = modell
-    einst.setdefault("benutzer", 1)
+    einst.setdefault("benutzer", benutzer)
     einst.setdefault("mitteilungen", True)
     einstellungen_speichern(einst)
-    print(f"  ✓ Kopplung erfolgreich! Modell: {modell.upper()}, Benutzer {einst['benutzer']}.")
+    print(f"  ✓ Kopplung & Auslesen erfolgreich! Modell: {modell.upper()}, Benutzer {benutzer}, {len(messungen)} Messwert(e) im Speicher.")
+    for rec in messungen[-3:]:
+        p_txt = f" · Puls {rec['bpm']}" if rec.get("bpm") else ""
+        print(f"    • {rec['datetime'].strftime('%d.%m.%Y %H:%M:%S')}: {rec['sys']}/{rec['dia']} mmHg{p_txt}")
+    if messungen and "/exec" in str(einst.get("url", "")):
+        neu, gesendet = neue_messungen_verarbeiten(einst, messungen, max_alter_tage=STANDARD_MAX_ALTER_TAGE)
+        if gesendet:
+            print(f"  ✓ {gesendet} neue Messung(en) direkt ins Gesundheitscockpit übertragen.")
     return 0
 
 
