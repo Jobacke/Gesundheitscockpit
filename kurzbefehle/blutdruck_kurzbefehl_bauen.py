@@ -87,18 +87,27 @@ def _text_token_string(parts: list) -> dict:
     }
 
 
-def _quantity(output_uuid: str, name: str, unit: str) -> dict:
+def _named_var_attachment(var_name: str) -> dict:
+    return {
+        "Value": {
+            "Type": "Variable",
+            "VariableName": var_name,
+        },
+        "WFSerializationType": "WFTextTokenAttachment",
+    }
+
+
+def _quantity_var(var_name: str, unit: str) -> dict:
     # Exaktes Apple-iOS-Schema (verifiziert gegen iPhoneOS 26.2+ HealthKit-Referenz):
-    # Magnitude als WFTextTokenString mit {0, 1}-ActionOutput-Attachment.
+    # Magnitude als WFTextTokenString mit {0, 1}-Variable-Attachment.
     return {
         "WFSerializationType": "WFQuantityFieldValue",
         "Value": {
             "Unit": unit,
             "Magnitude": _text_token_string([
                 {
-                    "Type": "ActionOutput",
-                    "OutputUUID": output_uuid,
-                    "OutputName": name,
+                    "Type": "Variable",
+                    "VariableName": var_name,
                 }
             ]),
         },
@@ -211,13 +220,21 @@ def workflow_bauen(empfaenger_url: str) -> dict:
                 "WFInput": _action_output(u_messungen, "Wörterbuchwert"),
             },
         },
-        # 7a) sys, dia, puls, iso aus Repeat Item lesen
+        # 7a) sys, dia, puls, datum aus Repeat Item lesen und als benannte Variablen speichern
+        #     (erscheinen auf dem iPhone direkt mit klarem Namen in der Leiste über der Tastatur!)
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.getvalueforkey",
             "WFWorkflowActionParameters": {
                 "UUID": u_sys,
                 "WFDictionaryKey": "sys",
                 "WFInput": _repeat_item(),
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.setvariable",
+            "WFWorkflowActionParameters": {
+                "WFVariableName": "Systole",
+                "WFInput": _action_output(u_sys, "Wörterbuchwert"),
             },
         },
         {
@@ -229,11 +246,25 @@ def workflow_bauen(empfaenger_url: str) -> dict:
             },
         },
         {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.setvariable",
+            "WFWorkflowActionParameters": {
+                "WFVariableName": "Diastole",
+                "WFInput": _action_output(u_dia, "Wörterbuchwert"),
+            },
+        },
+        {
             "WFWorkflowActionIdentifier": "is.workflow.actions.getvalueforkey",
             "WFWorkflowActionParameters": {
                 "UUID": u_puls,
                 "WFDictionaryKey": "puls",
                 "WFInput": _repeat_item(),
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.setvariable",
+            "WFWorkflowActionParameters": {
+                "WFVariableName": "Puls",
+                "WFInput": _action_output(u_puls, "Wörterbuchwert"),
             },
         },
         {
@@ -244,7 +275,7 @@ def workflow_bauen(empfaenger_url: str) -> dict:
                 "WFInput": _repeat_item(),
             },
         },
-        # 7b) Datum (YYYY-MM-DD HH:mm:ss) in echtes Datum umwandeln
+        # 7b) Datum (YYYY-MM-DD HH:mm:ss) in echtes Datum umwandeln & als „Messzeit“ speichern
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.date",
             "WFWorkflowActionParameters": {
@@ -255,16 +286,22 @@ def workflow_bauen(empfaenger_url: str) -> dict:
                 ]),
             },
         },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.setvariable",
+            "WFWorkflowActionParameters": {
+                "WFVariableName": "Messzeit",
+                "WFInput": _action_output(u_datum, "Datum"),
+            },
+        },
         # 7c) Blutdruck Systolisch & Diastolisch getrennt (mit identischem Zeitstempel!) in Apple Health protokollieren
-        #     Exakte Apple-HealthKit-Labels: „Systolic Blood Pressure“ & „Diastolic Blood Pressure“
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.health.quantity.log",
             "WFWorkflowActionParameters": {
                 "UUID": _uid(),
                 "WFQuantitySampleType": "Systolic Blood Pressure",
-                "WFQuantitySampleQuantity": _quantity(u_sys, "sys", "mmHg"),
+                "WFQuantitySampleQuantity": _quantity_var("Systole", "mmHg"),
                 "WFQuantitySampleAdditionalQuantity": _quantity_unit_only("mmHg"),
-                "WFQuantitySampleDate": _action_output(u_datum, "Datum"),
+                "WFQuantitySampleDate": _named_var_attachment("Messzeit"),
             },
         },
         {
@@ -272,9 +309,9 @@ def workflow_bauen(empfaenger_url: str) -> dict:
             "WFWorkflowActionParameters": {
                 "UUID": _uid(),
                 "WFQuantitySampleType": "Diastolic Blood Pressure",
-                "WFQuantitySampleQuantity": _quantity(u_dia, "dia", "mmHg"),
+                "WFQuantitySampleQuantity": _quantity_var("Diastole", "mmHg"),
                 "WFQuantitySampleAdditionalQuantity": _quantity_unit_only("mmHg"),
-                "WFQuantitySampleDate": _action_output(u_datum, "Datum"),
+                "WFQuantitySampleDate": _named_var_attachment("Messzeit"),
             },
         },
         # 7d) Falls Puls > 0, auch Herzfrequenz protokollieren
@@ -287,7 +324,19 @@ def workflow_bauen(empfaenger_url: str) -> dict:
                 "WFNumberValue": "0",
                 "WFInput": {
                     "Type": "Variable",
-                    "Variable": _action_output(u_puls, "puls", coercion="WFNumberContentItem"),
+                    "Variable": {
+                        "Value": {
+                            "Type": "Variable",
+                            "VariableName": "Puls",
+                            "Aggrandizements": [
+                                {
+                                    "Type": "WFCoercionVariableAggrandizement",
+                                    "CoercionItemClass": "WFNumberContentItem",
+                                }
+                            ],
+                        },
+                        "WFSerializationType": "WFTextTokenAttachment",
+                    },
                 },
             },
         },
@@ -296,9 +345,9 @@ def workflow_bauen(empfaenger_url: str) -> dict:
             "WFWorkflowActionParameters": {
                 "UUID": _uid(),
                 "WFQuantitySampleType": "Heart Rate",
-                "WFQuantitySampleQuantity": _quantity(u_puls, "puls", "count/min"),
+                "WFQuantitySampleQuantity": _quantity_var("Puls", "count/min"),
                 "WFQuantitySampleAdditionalQuantity": _quantity_unit_only("count/min"),
-                "WFQuantitySampleDate": _action_output(u_datum, "Datum"),
+                "WFQuantitySampleDate": _named_var_attachment("Messzeit"),
             },
         },
         {
