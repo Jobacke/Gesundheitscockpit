@@ -238,13 +238,23 @@ def workflow_bauen(empfaenger_url: str) -> dict:
                 ]),
             },
         },
-        # 7c) Blutdruck (Systole + Diastole) in Apple Health protokollieren
+        # 7c) Blutdruck Systolisch & Diastolisch getrennt (mit identischem Zeitstempel!) in Apple Health protokollieren
+        #     (iOS 17/18/26 erwartet „Blood Pressure Systolic“ und „Blood Pressure Diastolic“ als getrennte Typen)
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.health.quantity.log",
             "WFWorkflowActionParameters": {
-                "WFQuantitySampleType": "Blood Pressure",
+                "WFQuantitySampleType": "Blood Pressure Systolic",
                 "WFQuantitySampleQuantity": _quantity(u_sys, "sys", "mmHg"),
-                "WFQuantitySampleAdditionalQuantity": _quantity(u_dia, "dia", "mmHg"),
+                "WFQuantitySampleDate": _text_token_string([
+                    {"Type": "ActionOutput", "OutputUUID": u_datum, "OutputName": "Datum"},
+                ]),
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.health.quantity.log",
+            "WFWorkflowActionParameters": {
+                "WFQuantitySampleType": "Blood Pressure Diastolic",
+                "WFQuantitySampleQuantity": _quantity(u_dia, "dia", "mmHg"),
                 "WFQuantitySampleDate": _text_token_string([
                     {"Type": "ActionOutput", "OutputUUID": u_datum, "OutputName": "Datum"},
                 ]),
