@@ -82,7 +82,13 @@ function einrichten() {
     Logger.log('✓ Zeitsteuerung für Dienste angelegt (alle 3 Stunden).');
   }
   const url = ScriptApp.getService().getUrl();
-  Logger.log('URL für Health Auto Export:\n' + (url ? url + '?key=' + key : '(erst bereitstellen, dann erneut ausführen)'));
+  Logger.log('Schlüssel (KEY): ' + key);
+  if (url && url.indexOf('/dev') > 0) {
+    Logger.log('⚠ Hinweis: ScriptApp.getService().getUrl() zeigt im Editor die Test-URL (/dev).');
+    Logger.log('Bitte die echte Web-App-URL aus „Bereitstellen → Bereitstellungen verwalten“ (endet auf /exec) nehmen und ?key=' + key + ' anhängen.');
+  } else {
+    Logger.log('URL für Health Auto Export / Omron-Brücke:\n' + (url ? url + '?key=' + key : '(erst bereitstellen, dann erneut ausführen)'));
+  }
 }
 
 /* ---------- Verarbeitung ---------- */

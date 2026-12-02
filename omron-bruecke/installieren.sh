@@ -39,14 +39,19 @@ echo "▶ 2/6 Python-Umgebung einrichten …"
 echo "  ✓ bleak $("$DATEN/venv/bin/python" -c 'import importlib.metadata as m; print(m.version("bleak"))')"
 
 echo "▶ 3/6 Empfänger-URL & Benutzerprofil"
-if [ -f "$DATEN/einstellungen.json" ] && grep -q '"url"' "$DATEN/einstellungen.json"; then
-  echo "  ✓ Empfänger-URL schon gespeichert (zum Ändern: rm ~/.omron-bruecke/einstellungen.json)"
+if [ -f "$DATEN/einstellungen.json" ] && grep -q '"/exec' "$DATEN/einstellungen.json" 2>/dev/null || ( [ -f "$DATEN/einstellungen.json" ] && grep -q '/exec?' "$DATEN/einstellungen.json" ); then
+  echo "  ✓ Empfänger-URL (/exec) schon gespeichert (zum Ändern: sh $ORDNER/dienst.sh url)"
 else
-  echo "  Füge die URL aus Apps Script ein (beginnt mit https://script.google.com/macros/s/ und enthält ?key=…):"
+  echo "  Füge die produktive Web-App-URL ein (aus Apps Script → Bereitstellen → Bereitstellungen verwalten"
+  echo "  oder aus Health Auto Export – beginnt mit https://script.google.com/macros/s/ und enthält /exec?key=…):"
   read -r URL
   case "$URL" in
-    https://script.google.com/macros/s/*key=*) ;;
-    *) echo "✗ Das sieht nicht nach der Empfänger-URL aus. Skript bitte neu starten."; exit 1;;
+    https://script.google.com/macros/s/*/dev*)
+      echo "✗ Das ist die Test-URL (/dev) – sie funktioniert nicht im Hintergrund."
+      echo "  Bitte in Apps Script unter „Bereitstellen → Bereitstellungen verwalten“ die Web-App-URL mit /exec kopieren!"
+      exit 1;;
+    https://script.google.com/macros/s/*/exec*key=*) ;;
+    *) echo "✗ Das sieht nicht nach der produktiven Empfänger-URL (/exec?key=…) aus. Skript bitte neu starten."; exit 1;;
   esac
   printf "  Welches Benutzerprofil nutzt du am Omron X7? [1 oder 2, Enter = 1]: "
   read -r BENUTZER

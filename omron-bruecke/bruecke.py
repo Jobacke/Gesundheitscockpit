@@ -312,7 +312,16 @@ async def befehl_koppeln(args):
     print(f"  ✓ X7 erkannt: {name or '(ohne Namen)'} ({dev.address})")
     print("  ▶ Stelle Verbindung her – falls macOS fragt, bitte auf „Verbinden“ / „Koppeln“ klicken …")
     await asyncio.sleep(0.4)
-    modell = await geraet_koppeln(dev, modell_hinweis=einst.get("modell"), timeout=45.0)
+    try:
+        modell = await geraet_koppeln(dev, modell_hinweis=einst.get("modell"), timeout=45.0)
+    except Exception as exc:
+        if "Code=14" in str(exc) or "Peer removed pairing" in str(exc):
+            print("✗ Bluetooth-Kopplung veraltet (macOS Code 14):")
+            print("  1. Auf dem Mac: Systemeinstellungen → Bluetooth → beim „X7 Smart AFib“ auf (i) → „Dieses Gerät ignorieren“.")
+            print("  2. Am X7 die Bluetooth-Taste gedrückt halten, bis „P“ blinkt.")
+            print("  3. Danach diesen Schritt erneut starten.")
+            return 1
+        raise
     einst["geraet"] = dev.address
     if name:
         einst["geraetName"] = name
@@ -336,7 +345,15 @@ async def befehl_sync(args):
 
     await asyncio.sleep(0.4)
     benutzer = int(einst.get("benutzer", 1))
-    modell, messungen = await messungen_auslesen(dev, benutzer=benutzer, modell_hinweis=einst.get("modell"))
+    try:
+        modell, messungen = await messungen_auslesen(dev, benutzer=benutzer, modell_hinweis=einst.get("modell"))
+    except Exception as exc:
+        if "Code=14" in str(exc) or "Peer removed pairing" in str(exc):
+            print("✗ Bluetooth-Kopplung veraltet (macOS Code 14):")
+            print("  Auf dem Mac unter Systemeinstellungen → Bluetooth das „X7 Smart AFib“ ignorieren,")
+            print("  am X7 „P“ blinken lassen und einmal  sh ~/Gesundheitscockpit/omron-bruecke/dienst.sh koppeln  ausführen.")
+            return 1
+        raise
     if einst.get("modell") != modell or einst.get("geraet") != dev.address:
         einst["modell"] = modell
         einst["geraet"] = dev.address

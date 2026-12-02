@@ -81,7 +81,9 @@ Alle Befehle laufen über das kleine Steuer-Skript `omron-bruecke/dienst.sh`:
 sh ~/Gesundheitscockpit/omron-bruecke/dienst.sh status    # Status, letzter Sync & letzte Logzeilen
 sh ~/Gesundheitscockpit/omron-bruecke/dienst.sh log       # Live-Protokoll verfolgen
 sh ~/Gesundheitscockpit/omron-bruecke/dienst.sh sync      # Einmalig manuell auslesen
-sh ~/Gesundheitscockpit/omron-bruecke/dienst.sh neustart  # Hintergrunddienst neu starten
+sh ~/Gesundheitscockpit/omron-bruecke/dienst.sh koppeln   # Bluetooth-Kopplung neu herstellen
+sh ~/Gesundheitscockpit/omron-bruecke/dienst.sh url       # Empfänger-URL (/exec) ändern & Kurzbefehl neu bauen
+sh ~/Gesundheitscockpit/omron-bruecke/dienst.sh neustart  # Hintergrunddienst neu bauen & starten
 sh ~/Gesundheitscockpit/omron-bruecke/dienst.sh stop      # Hintergrunddienst anhalten
 ```
 
