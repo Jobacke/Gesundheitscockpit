@@ -156,24 +156,36 @@ case "${1:-status}" in
     echo "✓ Hintergrunddienst $LABEL neu gestartet."
     ;;
   url)
-    echo "Füge deine produktive Web-App-URL ein (muss auf /exec?key=… enden, NICHT /dev):"
+    echo "Füge die Web-App-URL aus Apps Script ein (endet auf /exec – ?key=… wird automatisch ergänzt, falls schon bekannt):"
     read -r NEUE_URL
     case "$NEUE_URL" in
       https://script.google.com/macros/s/*/dev*)
-        echo "✗ Das ist die Test-URL (/dev). Bitte in Apps Script unter „Bereitstellen → Bereitstellungen verwalten“ die Web-App-URL mit /exec kopieren!"
+        echo "✗ Das ist die Test-URL (/dev). Bitte in Apps Script unter „Bereitstellen → Bereitstellungen verwalten → Web-App → URL“ auf Kopieren klicken (endet auf /exec)!"
         exit 1;;
-      https://script.google.com/macros/s/*/exec*key=*) ;;
+      https://script.google.com/macros/s/*/exec*) ;;
       *)
-        echo "✗ Ungültiges Format. Erwartet: https://script.google.com/macros/s/…/exec?key=…"
+        echo "✗ Ungültiges Format. Erwartet: https://script.google.com/macros/s/…/exec"
         exit 1;;
     esac
     URL="$NEUE_URL" "$VENV_PY" -c '
-import json, os
+import json, os, urllib.parse, urllib.request
 pfad = os.path.expanduser("~/.omron-bruecke/einstellungen.json")
 e = json.load(open(pfad)) if os.path.exists(pfad) else {}
-e["url"] = os.environ["URL"].strip()
+neu = os.environ["URL"].strip()
+if "key=" not in neu:
+    alt = e.get("url", "")
+    qs = urllib.parse.parse_qs(urllib.parse.urlparse(alt).query)
+    key = (qs.get("key") or [""])[0]
+    if not key:
+        raise SystemExit("✗ Kein gespeicherter key gefunden – bitte ?key=DEIN_SCHLUESSEL anhängen.")
+    neu = neu + ("&" if "?" in neu else "?") + "key=" + key
+    print("✓ Gespeicherter Schlüssel (?key=…) automatisch angehängt.")
+e["url"] = neu
 json.dump(e, open(pfad, "w"), indent=2, ensure_ascii=False)
 os.chmod(pfad, 0o600)
+with urllib.request.urlopen(neu, timeout=15) as r:
+    body = r.read().decode("utf-8", errors="replace").strip()
+    print("✓ Live-Test Empfänger:", body[:120])
 '
     echo "✓ Empfänger-URL gespeichert."
     "$VENV_PY" "$REPO/kurzbefehle/blutdruck_kurzbefehl_bauen.py"
