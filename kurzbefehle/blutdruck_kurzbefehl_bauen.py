@@ -98,18 +98,18 @@ def _named_var_attachment(var_name: str) -> dict:
 
 
 def _quantity_var(var_name: str, unit: str) -> dict:
-    # Exaktes Apple-iOS-Schema (verifiziert gegen iPhoneOS 26.2+ HealthKit-Referenz):
-    # Magnitude als WFTextTokenString mit {0, 1}-Variable-Attachment.
+    # Verifiziert anhand iOS-27-Screenshot: benannte Variable als WFTextTokenAttachment in Magnitude
     return {
         "WFSerializationType": "WFQuantityFieldValue",
         "Value": {
             "Unit": unit,
-            "Magnitude": _text_token_string([
-                {
+            "Magnitude": {
+                "Value": {
                     "Type": "Variable",
                     "VariableName": var_name,
-                }
-            ]),
+                },
+                "WFSerializationType": "WFTextTokenAttachment",
+            },
         },
     }
 
@@ -293,25 +293,17 @@ def workflow_bauen(empfaenger_url: str) -> dict:
                 "WFInput": _action_output(u_datum, "Datum"),
             },
         },
-        # 7c) Blutdruck Systolisch & Diastolisch getrennt (mit identischem Zeitstempel!) in Apple Health protokollieren
+        # 7c) Blutdruck (Systolisch + Diastolisch in EINER Aktion auf iOS 27!) in Apple Health protokollieren
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.health.quantity.log",
             "WFWorkflowActionParameters": {
                 "UUID": _uid(),
                 "WFQuantitySampleType": "Systolic Blood Pressure",
                 "WFQuantitySampleQuantity": _quantity_var("Systole", "mmHg"),
-                "WFQuantitySampleAdditionalQuantity": _quantity_unit_only("mmHg"),
-                "WFQuantitySampleDate": _named_var_attachment("Messzeit"),
-            },
-        },
-        {
-            "WFWorkflowActionIdentifier": "is.workflow.actions.health.quantity.log",
-            "WFWorkflowActionParameters": {
-                "UUID": _uid(),
-                "WFQuantitySampleType": "Diastolic Blood Pressure",
-                "WFQuantitySampleQuantity": _quantity_var("Diastole", "mmHg"),
-                "WFQuantitySampleAdditionalQuantity": _quantity_unit_only("mmHg"),
-                "WFQuantitySampleDate": _named_var_attachment("Messzeit"),
+                "WFQuantitySampleAdditionalQuantity": _quantity_var("Diastole", "mmHg"),
+                "WFQuantitySampleDate": _text_token_string([
+                    {"Type": "Variable", "VariableName": "Messzeit"},
+                ]),
             },
         },
         # 7d) Falls Puls > 0, auch Herzfrequenz protokollieren
@@ -347,7 +339,9 @@ def workflow_bauen(empfaenger_url: str) -> dict:
                 "WFQuantitySampleType": "Heart Rate",
                 "WFQuantitySampleQuantity": _quantity_var("Puls", "count/min"),
                 "WFQuantitySampleAdditionalQuantity": _quantity_unit_only("count/min"),
-                "WFQuantitySampleDate": _named_var_attachment("Messzeit"),
+                "WFQuantitySampleDate": _text_token_string([
+                    {"Type": "Variable", "VariableName": "Messzeit"},
+                ]),
             },
         },
         {
