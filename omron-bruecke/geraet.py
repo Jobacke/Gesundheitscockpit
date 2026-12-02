@@ -222,7 +222,13 @@ class _OmronTransport:
                 pass
         self._notify_active = False
 
-    async def _send_and_wait(self, cmd: bytes, timeout: float = 1.5, retries: int = 5):
+    async def _send_and_wait(
+        self,
+        cmd: bytes,
+        timeout: float = 1.5,
+        retries: int = 5,
+        force_response: bool = False,
+    ):
         single = len(self.profil.tx_uuids) == 1
         width = max(16, len(cmd)) if single else 16
         for attempt in range(1, retries + 1):
@@ -234,7 +240,14 @@ class _OmronTransport:
                 chunk = rest[:width]
                 rest = rest[width:]
                 if single:
-                    await self.client.write_gatt_char(self.profil.tx_uuids[0], chunk, response=False)
+                    use_resp = force_response
+                    try:
+                        await self.client.write_gatt_char(self.profil.tx_uuids[0], chunk, response=use_resp)
+                    except Exception:
+                        if use_resp:
+                            await self.client.write_gatt_char(self.profil.tx_uuids[0], chunk, response=False)
+                        else:
+                            raise
                 else:
                     await self.client.write_gatt_char(self.profil.tx_uuids[ch_idx], chunk)
                 ch_idx += 1
@@ -244,8 +257,8 @@ class _OmronTransport:
                     raise self._rx_error
                 return
             except asyncio.TimeoutError:
-                log.debug("BLE-Antwort-Timeout (%d/%d)", attempt, retries)
-        raise TimeoutError("Omron-Gerät antwortet nicht (5 Versuche fehlgeschlagen)")
+                log.info("  … warte auf Antwort vom X7 (Versuch %d/%d)", attempt, retries)
+        raise TimeoutError("Omron-Gerät antwortet nicht (keine RX-Antwort erhalten)")
 
     async def unlock(self, key: bytes = STANDARD_PAIRING_KEY):
         if not self.profil.requires_unlock or not self.profil.unlock_uuid:
@@ -291,15 +304,22 @@ class _OmronTransport:
                 except Exception:
                     pass
 
-    async def start_transmission(self, timeout: float = 2.0):
+    async def start_transmission(self, timeout: float = 2.0, retries: int = 5, force_response: bool = False):
         await self.enable_notify()
-        await self._send_and_wait(bytes.fromhex("0800000000100018"), timeout=timeout)
+        await self._send_and_wait(
+            bytes.fromhex("0800000000100018"),
+            timeout=timeout,
+            retries=retries,
+            force_response=force_response,
+        )
         if self.rx_type != b"\x80\x00":
             raise ValueError(f"Unerwartete Start-Antwort: {(self.rx_type or b'').hex()}")
 
     async def end_transmission(self):
         try:
             await self._send_and_wait(bytes.fromhex("080f000000000007"), timeout=1.5, retries=2)
+        except Exception:
+            pass
         finally:
             await self.disable_notify()
 
@@ -348,19 +368,45 @@ async def geraet_koppeln(
 ) -> Tuple[str, List[Dict]]:
     """
     Stellt die einmalige Bluetooth-Kopplung her und liest in derselben Verbindung
-    direkt die gespeicherten Messwerte aus (viele Omron-Geräte wie HEM-7380T
-    speichern das OS-Bonding erst sauber, wenn ein vollständiger Abruf lief).
+    direkt die gespeicherten Messwerte aus.
+
+    Auf macOS löst CoreBluetooth den OS-Kopplungsdialog nur bei einem GATT-Zugriff
+    MIT Antwort (Read oder Write-With-Response) auf ein geschütztes Merkmal aus.
     """
-    async with BleakClient(ziel, timeout=timeout) as client:
+    client = BleakClient(ziel, timeout=timeout)
+    await client.connect()
+    try:
         profil = await profil_erkennen(client, modell_hinweis)
         dienste = sorted({s.uuid.lower()[:8] for s in client.services})
         log.info("Erkanntes Modell: %s (Dienste: %s)", profil.modell.upper(), ", ".join(dienste))
+        for svc in client.services:
+            if svc.uuid.lower() == profil.service_uuid:
+                chars_txt = ", ".join(f"{c.uuid[:8]}[{'/'.join(c.properties)}]" for c in svc.characteristics)
+                log.info("Merkmale in %s: %s", svc.uuid[:8], chars_txt)
+
         tx = _OmronTransport(client, profil)
         if not profil.os_bonding_only:
             await tx.pair_legacy()
+        else:
+            # Bei macOS CoreBluetooth durch Read-Zugriff auf geschützte Merkmale in 0xFE4A
+            # gezielt ATT Insufficient Authentication → macOS-Kopplungsdialog auslösen.
+            svc = client.services.get_service(profil.service_uuid)
+            if svc:
+                for ch in svc.characteristics:
+                    if "read" in ch.properties:
+                        try:
+                            log.info("Prüfe Kopplungsstatus über Merkmal %s …", ch.uuid[:8])
+                            await client.read_gatt_char(ch.uuid)
+                        except Exception as exc:
+                            log.info("  (Hinweis %s: %s)", ch.uuid[:8], exc)
 
-        # Großzügiges Start-Timeout, damit ein evtl. macOS-Kopplungsdialog bestätigt werden kann
-        await tx.start_transmission(timeout=15.0)
+        log.info("1/3 Starte Datenübertragung …")
+        # Wenn das TX-Merkmal Write-With-Response unterstützt, beim ersten Befehl erzwingen
+        tx_char = client.services.get_characteristic(profil.tx_uuids[0])
+        mit_antwort = bool(tx_char and "write" in tx_char.properties)
+        await tx.start_transmission(timeout=4.0, retries=3, force_response=mit_antwort)
+
+        log.info("2/3 Lese Messwerte aus dem X7-Speicher …")
         ergebnis: List[Dict] = []
         try:
             if benutzer in (1, 2) and benutzer <= len(profil.user_start_addresses):
@@ -371,14 +417,26 @@ async def geraet_koppeln(
             for idx in indizes:
                 start_addr = profil.user_start_addresses[idx]
                 anz = profil.records_per_user[idx]
-                raw_all = await tx.read_range(start_addr, anz * profil.record_size)
+                raw_all = bytearray()
+                for slot in range(anz):
+                    addr = start_addr + slot * profil.record_size
+                    raw_all += await tx.read_block(addr, profil.record_size)
+                    if (slot + 1) % 25 == 0:
+                        log.info("  … %d/%d Speicherplätze gelesen", slot + 1, anz)
                 for offset in range(0, len(raw_all), profil.record_size):
-                    rec = parse_record(raw_all[offset : offset + profil.record_size])
+                    rec = parse_record(bytes(raw_all[offset : offset + profil.record_size]))
                     if rec is not None:
                         rec["user"] = idx + 1
                         ergebnis.append(rec)
         finally:
+            log.info("3/3 Beende Übertragung …")
             await tx.end_transmission()
+    finally:
+        try:
+            if client.is_connected:
+                await client.disconnect()
+        except Exception:
+            pass
 
     ergebnis.sort(key=lambda r: r["datetime"])
     return profil.modell, ergebnis
@@ -394,7 +452,9 @@ async def messungen_auslesen(
     Liest alle gespeicherten Messwerte für den angegebenen Benutzer (1, 2 oder 0 = beide).
     Gibt (modell_name, liste_von_messungen) chronologisch sortiert zurück.
     """
-    async with BleakClient(ziel, timeout=timeout) as client:
+    client = BleakClient(ziel, timeout=timeout)
+    await client.connect()
+    try:
         profil = await profil_erkennen(client, modell_hinweis)
         tx = _OmronTransport(client, profil)
         await tx.unlock()
@@ -417,6 +477,12 @@ async def messungen_auslesen(
                         ergebnis.append(rec)
         finally:
             await tx.end_transmission()
+    finally:
+        try:
+            if client.is_connected:
+                await client.disconnect()
+        except Exception:
+            pass
 
     ergebnis.sort(key=lambda r: r["datetime"])
     return profil.modell, ergebnis
