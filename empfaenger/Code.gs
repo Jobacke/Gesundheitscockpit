@@ -16,6 +16,8 @@ const UID = 'Kbhtx1MbgMTJDdtdGyfp3DSfIk03';  // Firebase → Authentication → 
 const TZ = 'Europe/Berlin';
 const MORGEN_BIS_STUNDE = 12;                  // Messungen vor 12 Uhr = morgens, ab 12 Uhr = abends
 const BD_REIHE_MIN = 10;                       // Blutdruck-Einzelwerte innerhalb von 10 Minuten = eine Messreihe (Mittelwert)
+const BD_GLEICH_SEK = 20;                      // gleicher Wert aus zwei Quellen (Health + Mac-Brücke) innerhalb von 20 s = derselbe Messwert
+const BD_AUTO_QUELLEN = ['Apple Health', 'Omron X7'];   // automatisch übernommene Tageswerte (werden aktualisiert); „Hand“ bleibt
 const KALENDER = 'Veronika und Johannes';      // Kalender mit dem Dienstplan
 const KALENDER_ID = 'family00451237827764880286@group.calendar.google.com'; // stabile Google-Kalender-ID (bleibt auch bei Umbenennung gleich)
 const DIENST_TAGE_ZURUECK = 10, DIENST_TAGE_VOR = 7;
@@ -27,6 +29,8 @@ const BASE = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databas
 function doGet(e) {
   if (!keyOk_(e)) return text_('Kein Zugriff');
   if (e.parameter.lage) return lageAntwort_(e);   // „Siri, Lage“ – siehe Lage.gs / LAGE.md
+  if (e.parameter.bd === 'neu') return bdFuerAppleHealth_(e);
+  if (e.parameter.bd === 'ack') return bdAppleHealthQuittieren_(e);
   return text_('Gesundheitscockpit-Empfänger läuft.');
 }
 
@@ -99,7 +103,7 @@ function verarbeiten_(payload) {
           if (isNum_(e.qty)) t.health.gewicht = round_(e.qty, 1);
           break;
         case 'heart_rate': {
-          // Puls zur Blutdruckmessung: Omron schreibt ihn als Herzfrequenz nach Apple Health
+          // Puls zur Blutdruckmessung: Omron schreibt ihn als Herzfrequenz nach Apple Health (bzw. die Mac-Brücke direkt)
           const wert = [e.qty, e.Avg, e.avg, e.Max].find(isNum_);
           if (wert != null) (t.hf = t.hf || []).push({ ts: p.ts, wert: wert, quelle: String(e.source || '') });
           break;
@@ -112,7 +116,8 @@ function verarbeiten_(payload) {
           break;
         case 'blood_pressure':
           if (isNum_(e.systolic) && isNum_(e.diastolic)) {
-            t.bd.push({ sys: Math.round(e.systolic), dia: Math.round(e.diastolic), zeit: p.zeit, ts: p.ts, tagesmittel: p.zeit === '00:00' });
+            t.bd.push({ sys: Math.round(e.systolic), dia: Math.round(e.diastolic), zeit: p.zeit, ts: p.ts, tagesmittel: p.zeit === '00:00',
+              quelle: String(e.source || 'Apple Health') });
           }
           break;
         case 'sleep_analysis':
@@ -140,6 +145,18 @@ function verarbeiten_(payload) {
     });
   });
 
+  // Blutdruck: Rohwerte früherer Lieferungen dazunehmen (Health Auto Export UND Mac-Brücke liefern für denselben Tag).
+  // So ergänzt jede Lieferung nur – eine spätere, unvollständige Lieferung löscht keine Messreihe mehr.
+  const bdTage = Object.keys(tage).filter((d) => tage[d].bd.some((b) => !b.tagesmittel));
+  if (bdTage.length) {
+    const alt = getDocsAll_(bdTage.map((d) => `users/${UID}/health/${d}`));
+    bdTage.forEach((d, i) => {
+      const t = tage[d], a = alt[i] || {};
+      (a.bdRoh || []).forEach((b) => { if (b && isNum_(b.ts)) t.bd.push({ sys: b.sys, dia: b.dia, zeit: b.zeit, ts: b.ts, quelle: b.quelle || 'Apple Health' }); });
+      (a.hfRoh || []).forEach((h) => { if (h && isNum_(h.ts)) (t.hf = t.hf || []).push({ ts: h.ts, wert: h.wert, quelle: h.quelle || '' }); });
+    });
+  }
+
   let geschrieben = 0, gefuellt = 0;
   const jetzt = new Date().toISOString();
   const healthPatches = [];
@@ -157,7 +174,8 @@ function verarbeiten_(payload) {
       };
     }
     // Einzelwerte, die innerhalb von BD_REIHE_MIN Minuten liegen, sind EINE Messreihe (z. B. Omron X7: 3 Messungen) → Mittelwert
-    const roh = t.bd.filter((b) => !b.tagesmittel).sort((a, b) => a.ts - b.ts);
+    const roh = ohneDoppelte_(t.bd.filter((b) => !b.tagesmittel), (a, b) => a.sys === b.sys && a.dia === b.dia);
+    if (t.hf) t.hf = ohneDoppelte_(t.hf, (a, b) => a.wert === b.wert);
     const einzel = [];
     roh.forEach((b) => {
       const reihe = einzel[einzel.length - 1];
@@ -173,10 +191,18 @@ function verarbeiten_(payload) {
       const vomGeraet = fenster.filter((h) => /omron|blutdruck|blood/i.test(h.quelle));
       const hf = vomGeraet.length ? vomGeraet : fenster;
       r.puls = hf.length ? Math.round(hf.reduce((x, h) => x + h.wert, 0) / hf.length) : null;
+      r.hfGenutzt = hf;
+      r.quelle = r.werte.some((b) => /mac-brücke/i.test(b.quelle)) ? 'Omron X7' : 'Apple Health';
     });
     const mittel = t.bd.filter((b) => b.tagesmittel);
     if (einzel.length) t.health.bdMessungen = einzel.map((r) => ({ sys: r.sys, dia: r.dia, puls: r.puls, zeit: r.zeit, anzahl: r.werte.length, einzel: r.werte.map((b) => `${b.sys}/${b.dia}`).join(' · ') }));
     if (mittel.length) t.health.bdTagesmittel = { sys: mittel[0].sys, dia: mittel[0].dia };
+    if (roh.length) {
+      // Rohwerte für die nächste Lieferung aufheben (nur die Pulswerte, die zu Messreihen gehören – nicht die ganze Apple-Watch-Herzfrequenz)
+      t.health.bdRoh = roh.map((b) => ({ ts: b.ts, sys: b.sys, dia: b.dia, zeit: b.zeit, quelle: b.quelle }));
+      t.health.hfRoh = ohneDoppelte_([].concat.apply([], einzel.map((r) => r.hfGenutzt)), (a, b) => a.wert === b.wert)
+        .map((h) => ({ ts: h.ts, wert: h.wert, quelle: h.quelle }));
+    }
 
     if (Object.keys(t.health).length) {
       healthPatches.push({ path: `users/${UID}/health/${datum}`, obj: Object.assign({ datum: datum, aktualisiert: jetzt }, t.health) });
@@ -198,9 +224,9 @@ function verarbeiten_(payload) {
   if (tageKandidaten.length) {
     const vorhandene = getDocsAll_(tageKandidaten.map((k) => `users/${UID}/tage/${k.datum}`));
     const tagePatches = [];
-    const bdNeu = (alt, r) => (alt == null || (alt.quelle === 'Apple Health' &&
-      (alt.sys !== r.sys || alt.dia !== r.dia || alt.zeit !== r.zeit || alt.anzahl !== r.werte.length || (r.puls != null && alt.puls !== r.puls))));
-    const bdWert = (r) => ({ sys: r.sys, dia: r.dia, puls: r.puls, zeit: r.zeit, quelle: 'Apple Health', anzahl: r.werte.length });
+    const bdNeu = (alt, r) => (alt == null || (BD_AUTO_QUELLEN.indexOf(alt.quelle) >= 0 &&
+      (alt.sys !== r.sys || alt.dia !== r.dia || alt.zeit !== r.zeit || alt.anzahl !== r.werte.length || alt.quelle !== r.quelle || (r.puls != null && alt.puls !== r.puls))));
+    const bdWert = (r) => ({ sys: r.sys, dia: r.dia, puls: r.puls, zeit: r.zeit, quelle: r.quelle, anzahl: r.werte.length });
 
     tageKandidaten.forEach((k, idx) => {
       const vorhanden = vorhandene[idx] || {};
@@ -406,6 +432,14 @@ function parseDate_(s) {
   const iso = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}${m[7]}:${m[8]}`;
   const d = new Date(iso);
   return { datum: Utilities.formatDate(d, TZ, 'yyyy-MM-dd'), zeit: Utilities.formatDate(d, TZ, 'HH:mm'), ts: d.getTime() };
+}
+// Gleiche Messwerte aus zwei Quellen nur einmal zählen: sortiert nach Zeit, „gleich“ = gleiche Werte innerhalb BD_GLEICH_SEK
+function ohneDoppelte_(liste, gleich) {
+  const out = [];
+  liste.slice().sort((a, b) => a.ts - b.ts).forEach((x) => {
+    if (!out.some((y) => Math.abs(y.ts - x.ts) <= BD_GLEICH_SEK * 1000 && gleich(x, y))) out.push(x);
+  });
+  return out;
 }
 function zeitAus_(s) { const p = parseDate_(s); return p ? p.zeit : null; }
 function isNum_(x) { return typeof x === 'number' && isFinite(x); }
@@ -702,4 +736,129 @@ function tablettenVerarbeiten_(liste) {
   PropertiesService.getScriptProperties().setProperty('LETZTE_TABLETTEN',
     new Date().toISOString() + ' Medikamente in Health: ' + Object.keys(namen).join(', ') + (filter ? ` (Filter: ${filter})` : '') + ` · ${gesetzt} Tag(e) abgehakt`);
   return gesetzt;
+}
+
+/* ---------- Apple-Health-Rücksync für Blutdruck (Mac-Brücke → iPhone Kurzbefehl → Apple Health) ---------- */
+// Die Mac-Brücke liest das Omron X7 per Bluetooth aus und sendet die Messungen an doPost().
+// Da macOS kein Apple Health hat, holt der iOS-Kurzbefehl „Blutdruck nach Health“ alle neuen
+// Messungen per GET (?bd=neu), protokolliert sie in Apple Health und quittiert sie (?bd=ack&ids=…).
+
+const BD_HEALTH_SYNCED_KEY = 'BD_HEALTH_SYNCED';
+const BD_HEALTH_MAX_IDS = 500;
+const BD_HEALTH_MAX_PRO_ABRUF = 50;
+
+function json_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+
+function bdSyncedIdsLaden_() {
+  const raw = PropertiesService.getScriptProperties().getProperty(BD_HEALTH_SYNCED_KEY);
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr : [];
+  } catch (err) {
+    return [];
+  }
+}
+
+function bdOffeneMessungen_(tage, alle) {
+  const n = Math.min(Math.max(Number(tage) || 7, 1), 30);
+  const jetzt = Date.now();
+  const pfade = [];
+  for (let i = n - 1; i >= 0; i--) {
+    const d = Utilities.formatDate(new Date(jetzt - i * 86400000), TZ, 'yyyy-MM-dd');
+    pfade.push(`users/${UID}/health/${d}`);
+  }
+  const docs = getDocsAll_(pfade);
+  const quittiert = alle ? {} : bdSyncedIdsLaden_().reduce((m, id) => { m[id] = true; return m; }, {});
+  const liste = [];
+  const gesehen = {};
+
+  docs.forEach((doc) => {
+    if (!doc || !Array.isArray(doc.bdRoh) || !doc.bdRoh.length) return;
+    const hfListe = Array.isArray(doc.hfRoh) ? doc.hfRoh : [];
+    doc.bdRoh.forEach((b) => {
+      if (!b || !isNum_(b.ts) || !isNum_(b.sys) || !isNum_(b.dia)) return;
+      // Werte, die schon aus Apple Health kamen, nicht erneut zurückschreiben
+      if (!alle && String(b.quelle || '').trim() === 'Apple Health') return;
+      const id = `${Math.round(b.ts)}_${Math.round(b.sys)}_${Math.round(b.dia)}`;
+      if (quittiert[id] || gesehen[id]) return;
+      gesehen[id] = true;
+
+      // Passenden Puls im Zeitfenster ±90 s suchen (bevorzugt vom Blutdruckgerät)
+      let besterHf = null;
+      let besterAbstand = 90001;
+      hfListe.forEach((h) => {
+        if (!h || !isNum_(h.ts) || !isNum_(h.wert)) return;
+        const abst = Math.abs(h.ts - b.ts);
+        if (abst > 90000) return;
+        const istGeraet = /omron|mac-brücke|blutdruck|blood/i.test(String(h.quelle || ''));
+        const effektiv = istGeraet ? abst : abst + 10000;
+        if (effektiv < besterAbstand) {
+          besterAbstand = effektiv;
+          besterHf = Math.round(h.wert);
+        }
+      });
+
+      const dt = new Date(b.ts);
+      liste.push({
+        id: id,
+        ts: Math.round(b.ts),
+        iso: Utilities.formatDate(dt, TZ, "yyyy-MM-dd'T'HH:mm:ssXXX"),
+        datum: Utilities.formatDate(dt, TZ, 'yyyy-MM-dd HH:mm:ss'),
+        sys: Math.round(b.sys),
+        dia: Math.round(b.dia),
+        puls: besterHf != null ? besterHf : 0,
+      });
+    });
+  });
+
+  liste.sort((a, b) => a.ts - b.ts);
+  return liste.slice(0, BD_HEALTH_MAX_PRO_ABRUF);
+}
+
+function bdFuerAppleHealth_(e) {
+  const tage = e && e.parameter ? e.parameter.tage : 7;
+  const alle = e && e.parameter && e.parameter.alle === '1';
+  const messungen = bdOffeneMessungen_(tage, alle);
+  const ids = messungen.map((m) => m.id).join(',');
+  return json_({
+    ok: true,
+    anzahl: messungen.length,
+    ids: ids,
+    messungen: messungen,
+  });
+}
+
+function bdAppleHealthQuittieren_(e) {
+  const raw = String((e && e.parameter && e.parameter.ids) || '').trim();
+  const neu = raw ? raw.split(',').map((s) => s.trim()).filter(Boolean) : [];
+  if (!neu.length) return json_({ ok: true, quittiert: 0 });
+  const alt = bdSyncedIdsLaden_();
+  const bekannt = alt.reduce((m, id) => { m[id] = true; return m; }, {});
+  let hinzu = 0;
+  neu.forEach((id) => {
+    if (!bekannt[id]) {
+      alt.push(id);
+      bekannt[id] = true;
+      hinzu++;
+    }
+  });
+  const gekuerzt = alt.slice(-BD_HEALTH_MAX_IDS);
+  const props = PropertiesService.getScriptProperties();
+  props.setProperty(BD_HEALTH_SYNCED_KEY, JSON.stringify(gekuerzt));
+  props.setProperty('LETZTER_HEALTH_RUECKSYNC', `${new Date().toISOString()} OK +${hinzu} (gesamt ${gekuerzt.length})`);
+  return json_({ ok: true, quittiert: hinzu, gesamt: gekuerzt.length });
+}
+
+function bdFuerHealthTesten() {
+  const offen = bdOffeneMessungen_(7, false);
+  Logger.log('Offene Blutdruck-Messungen für Apple Health (letzte 7 Tage): ' + offen.length);
+  offen.forEach((m) => Logger.log(`  ${m.iso} · ${m.sys}/${m.dia}` + (m.puls ? ` · Puls ${m.puls}` : '') + ` (${m.id})`));
+}
+
+function bdHealthSyncZuruecksetzen() {
+  PropertiesService.getScriptProperties().deleteProperty(BD_HEALTH_SYNCED_KEY);
+  Logger.log('✓ Quittierte Apple-Health-IDs zurückgesetzt. Beim nächsten Kurzbefehl-Lauf werden offene Messungen der letzten 7 Tage erneut angeboten.');
 }

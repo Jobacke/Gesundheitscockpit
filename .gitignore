@@ -1,1 +1,8 @@
 .DS_Store
+
+omron-bruecke/omblepy/
+omron-bruecke/protokoll/
+kurzbefehle/Blutdruck nach Health*.shortcut
+kurzbefehle/*.unsigned.shortcut
+__pycache__/
+*.pyc

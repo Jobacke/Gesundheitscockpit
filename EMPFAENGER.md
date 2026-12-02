@@ -52,10 +52,11 @@ Nach jeder Änderung an `Code.gs`: **Bereitstellen → Bereitstellungen verwalte
 
 ## Blutdruck-Messreihen (Omron X7 Smart AFib)
 
-- Das X7 misst dreimal und schreibt alle Einzelwerte nach Apple Health. Der Empfänger fasst Werte innerhalb von 10 Minuten (`BD_REIHE_MIN`) zu einer Messreihe zusammen und übernimmt den **Mittelwert** (`anzahl` = Zahl der Einzelwerte, in `health.bdMessungen` auch die Einzelwerte).
+- **Empfohlen (ohne OMRON connect & ohne Health Auto Export):** Die **Omron-Mac-Brücke** liest das X7 direkt per Bluetooth aus und füllt das Cockpit sofort – inkl. automatischem Apple-Health-Rücksync per signiertem iOS-Kurzbefehl (`?bd=neu` / `?bd=ack`). Komplette Anleitung: **[OMRON-BRUECKE.md](OMRON-BRUECKE.md)**.
+- Das X7 misst dreimal und schreibt alle Einzelwerte (über die Mac-Brücke oder Apple Health). Der Empfänger fasst Werte innerhalb von 10 Minuten (`BD_REIHE_MIN`) zu einer Messreihe zusammen, dedupliziert Mehrfachlieferungen innerhalb von 20 Sekunden (`BD_GLEICH_SEK`) und übernimmt den **Mittelwert** (`anzahl` = Zahl der Einzelwerte, in `health.bdMessungen` auch die Einzelwerte).
 - Tageswert morgens = **erste** Messreihe vor 12 Uhr, abends = **erste** Messreihe ab 12 Uhr (jeweils vor der Tablette). Weitere Messreihen stehen in `health.bdMessungen` und im Cockpit unter dem Blutdruckfeld.
-- Automatisch übernommene Werte werden aktualisiert, von Hand eingetragene bleiben.
-- Änderung betrifft `doPost` → nach dem Einfügen **Bereitstellen → Bereitstellungen verwalten → Bearbeiten → Version: Neue Version** (Adresse bleibt gleich).
+- Automatisch übernommene Werte (`Apple Health`, `Omron X7`) werden aktualisiert, von Hand eingetragene bleiben.
+- Änderung betrifft `doPost` & `doGet` → nach dem Einfügen **Bereitstellen → Bereitstellungen verwalten → Bearbeiten → Version: Neue Version** (Adresse bleibt gleich).
 
 ## Tabletten aus Apple Health (ab v1.7.0)
 

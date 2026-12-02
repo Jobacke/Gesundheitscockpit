@@ -2,7 +2,7 @@ import { firebaseConfig } from './firebase-config.js';
 import { createStore } from './store.js';
 import { berichtErstellen } from './bericht.js';
 
-const VERSION = '2.0.0';
+const VERSION = '2.0.1';
 const REQUIRE_PASSWORD_KEY = 'gc_require_password';
 const AUTO_AUTH_KEY = 'gc_auto_auth_v1';
 
@@ -1083,7 +1083,8 @@ async function renderMehr() {
       <div class="card-head"><h2>Datenquellen</h2></div>
       <div class="times">
         <div><span>Gewicht, Körperfett, Muskeln</span><strong style="color:var(--muted)">Garmin</strong></div>
-        <div><span>Schlaf, Ruhepuls, HRV, Blutdruck</span><strong style="color:var(--muted)">Apple Health</strong></div>
+        <div><span>Blutdruck &amp; Puls</span><strong style="color:var(--muted)">Omron X7 / Apple Health</strong></div>
+        <div><span>Schlaf, Ruhepuls, HRV</span><strong style="color:var(--muted)">Apple Health</strong></div>
         <div><span>Tabletten (nur von dort)</span><strong style="color:var(--muted)">Apple Health</strong></div>
         <div><span>Radtraining</span><strong style="color:var(--muted)">Analytics</strong></div>
       </div>
