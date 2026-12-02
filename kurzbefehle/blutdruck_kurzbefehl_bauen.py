@@ -88,23 +88,28 @@ def _text_token_string(parts: list) -> dict:
 
 
 def _quantity(output_uuid: str, name: str, unit: str) -> dict:
-    # WICHTIG: In WFQuantityFieldValue ist Magnitude das direkte ActionOutput-Dict
-    # (OHNE äußeren WFTextTokenAttachment-Wrapper – sonst ignoriert iOS die Variable!).
+    # Exaktes Apple-iOS-Schema (verifiziert gegen iPhoneOS 26.2+ HealthKit-Referenz):
+    # Magnitude als WFTextTokenString mit {0, 1}-ActionOutput-Attachment.
     return {
         "WFSerializationType": "WFQuantityFieldValue",
         "Value": {
             "Unit": unit,
-            "Magnitude": {
-                "Type": "ActionOutput",
-                "OutputUUID": output_uuid,
-                "OutputName": name,
-                "Aggrandizements": [
-                    {
-                        "Type": "WFCoercionVariableAggrandizement",
-                        "CoercionItemClass": "WFNumberContentItem",
-                    }
-                ],
-            },
+            "Magnitude": _text_token_string([
+                {
+                    "Type": "ActionOutput",
+                    "OutputUUID": output_uuid,
+                    "OutputName": name,
+                }
+            ]),
+        },
+    }
+
+
+def _quantity_unit_only(unit: str) -> dict:
+    return {
+        "WFSerializationType": "WFQuantityFieldValue",
+        "Value": {
+            "Unit": unit,
         },
     }
 
@@ -251,25 +256,25 @@ def workflow_bauen(empfaenger_url: str) -> dict:
             },
         },
         # 7c) Blutdruck Systolisch & Diastolisch getrennt (mit identischem Zeitstempel!) in Apple Health protokollieren
-        #     (iOS 17/18/26 erwartet „Blood Pressure Systolic“ und „Blood Pressure Diastolic“ als getrennte Typen)
+        #     Exakte Apple-HealthKit-Labels: „Systolic Blood Pressure“ & „Diastolic Blood Pressure“
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.health.quantity.log",
             "WFWorkflowActionParameters": {
-                "WFQuantitySampleType": "Blood Pressure Systolic",
+                "UUID": _uid(),
+                "WFQuantitySampleType": "Systolic Blood Pressure",
                 "WFQuantitySampleQuantity": _quantity(u_sys, "sys", "mmHg"),
-                "WFQuantitySampleDate": _text_token_string([
-                    {"Type": "ActionOutput", "OutputUUID": u_datum, "OutputName": "Datum"},
-                ]),
+                "WFQuantitySampleAdditionalQuantity": _quantity_unit_only("mmHg"),
+                "WFQuantitySampleDate": _action_output(u_datum, "Datum"),
             },
         },
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.health.quantity.log",
             "WFWorkflowActionParameters": {
-                "WFQuantitySampleType": "Blood Pressure Diastolic",
+                "UUID": _uid(),
+                "WFQuantitySampleType": "Diastolic Blood Pressure",
                 "WFQuantitySampleQuantity": _quantity(u_dia, "dia", "mmHg"),
-                "WFQuantitySampleDate": _text_token_string([
-                    {"Type": "ActionOutput", "OutputUUID": u_datum, "OutputName": "Datum"},
-                ]),
+                "WFQuantitySampleAdditionalQuantity": _quantity_unit_only("mmHg"),
+                "WFQuantitySampleDate": _action_output(u_datum, "Datum"),
             },
         },
         # 7d) Falls Puls > 0, auch Herzfrequenz protokollieren
@@ -289,11 +294,11 @@ def workflow_bauen(empfaenger_url: str) -> dict:
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.health.quantity.log",
             "WFWorkflowActionParameters": {
+                "UUID": _uid(),
                 "WFQuantitySampleType": "Heart Rate",
                 "WFQuantitySampleQuantity": _quantity(u_puls, "puls", "count/min"),
-                "WFQuantitySampleDate": _text_token_string([
-                    {"Type": "ActionOutput", "OutputUUID": u_datum, "OutputName": "Datum"},
-                ]),
+                "WFQuantitySampleAdditionalQuantity": _quantity_unit_only("count/min"),
+                "WFQuantitySampleDate": _action_output(u_datum, "Datum"),
             },
         },
         {
