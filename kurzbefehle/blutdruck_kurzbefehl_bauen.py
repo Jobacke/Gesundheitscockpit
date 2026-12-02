@@ -88,11 +88,23 @@ def _text_token_string(parts: list) -> dict:
 
 
 def _quantity(output_uuid: str, name: str, unit: str) -> dict:
+    # WICHTIG: In WFQuantityFieldValue ist Magnitude das direkte ActionOutput-Dict
+    # (OHNE äußeren WFTextTokenAttachment-Wrapper – sonst ignoriert iOS die Variable!).
     return {
         "WFSerializationType": "WFQuantityFieldValue",
         "Value": {
             "Unit": unit,
-            "Magnitude": _action_output(output_uuid, name, coercion="WFNumberContentItem"),
+            "Magnitude": {
+                "Type": "ActionOutput",
+                "OutputUUID": output_uuid,
+                "OutputName": name,
+                "Aggrandizements": [
+                    {
+                        "Type": "WFCoercionVariableAggrandizement",
+                        "CoercionItemClass": "WFNumberContentItem",
+                    }
+                ],
+            },
         },
     }
 
