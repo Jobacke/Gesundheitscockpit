@@ -1,13 +1,20 @@
 """
-Bluetooth-LE-Treiber für das Omron X7 Smart AFib (HEM-7380T) und ältere X7/M7 (HEM-7361T).
+Bluetooth-LE-Treiber für das Omron X7 Smart AFib (HEM-7380T1 / WLD3.0) und
+ältere X7/M7-Modelle (HEM-7361T).
 
 Arbeitet direkt mit bleak auf macOS (CoreBluetooth) ohne globalen Zustand.
-Erkennt anhand der GATT-Dienste automatisch das genaue Hardware-Protokoll.
+Implementiert für HEM-7380T1 zusätzlich:
+  - Stateless Token-Handshake (0x11 / 0x91) auf b305b680
+  - Settings-Mirror Pairing-Commit (0x0054 Index + Slot + 0x0080 Uhrzeit),
+    den WLD3.0-Geräte zwingend benötigen, um die Bluetooth-Kopplung dauerhaft
+    zu speichern und nach dem Abschalten wieder anzunehmen (verhindert HCI 0x06 /
+    macOS CoreBluetooth Code 14 „Peer removed pairing information“).
 """
 
 import asyncio
 import datetime
 import logging
+import secrets
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
@@ -31,8 +38,20 @@ LEGACY_TX_UUIDS = [
     "0ae12b00-aee8-11e1-a192-0002a5d5c51b",
     "10e1ba60-aee8-11e1-89e5-0002a5d5c51b",
 ]
-LEGACY_UNLOCK_UUID = "b305b680-aee7-11e1-a730-0002a5d5c51b"
+UNLOCK_UUID = "b305b680-aee7-11e1-a730-0002a5d5c51b"
 STANDARD_PAIRING_KEY = bytearray.fromhex("deadbeaf12341234deadbeaf12341234")
+
+
+@dataclass(frozen=True)
+class PairingCommitConfig:
+    settings_read_address: int
+    settings_write_address: int
+    time_sync_start: int
+    time_sync_end: int
+    index_size: int
+    slot_offset: int
+    slot_size: int
+    unread_clears: Tuple[Tuple[int, int, int], ...]
 
 
 @dataclass(frozen=True)
@@ -42,12 +61,13 @@ class GeraeteProfil:
     rx_uuids: Tuple[str, ...]
     tx_uuids: Tuple[str, ...]
     unlock_uuid: Optional[str]
-    requires_unlock: bool
+    unlock_mode: str  # "token" (WLD3.0 0x11/0x91) | "legacy" (0x01+key) | "none"
     os_bonding_only: bool
     user_start_addresses: Tuple[int, ...]
     records_per_user: Tuple[int, ...]
     record_size: int = 0x10
     block_size: int = 0x10
+    pairing_commit: Optional[PairingCommitConfig] = None
 
 
 PROFIL_HEM_7380T = GeraeteProfil(
@@ -55,11 +75,29 @@ PROFIL_HEM_7380T = GeraeteProfil(
     service_uuid=OMRON_FE4A_SERVICE,
     rx_uuids=("49123040-aee8-11e1-a74d-0002a5d5c51b",),
     tx_uuids=("db5b55e0-aee7-11e1-965e-0002a5d5c51b",),
-    unlock_uuid=None,
-    requires_unlock=False,
+    unlock_uuid=UNLOCK_UUID,
+    unlock_mode="token",
     os_bonding_only=True,
     user_start_addresses=(0x01C4, 0x0804),
     records_per_user=(100, 100),
+    block_size=0x10,
+    pairing_commit=PairingCommitConfig(
+        settings_read_address=0x0010,
+        settings_write_address=0x0054,
+        time_sync_start=0x2C,
+        time_sync_end=0x3C,
+        index_size=0x18,
+        slot_offset=0x18,
+        slot_size=10,
+        unread_clears=(
+            (0x04, 2, 0x8000),
+            (0x06, 2, 0x8000),
+            (0x11, 1, 0x80),
+            (0x13, 1, 0x80),
+            (0x15, 1, 0x80),
+            (0x17, 1, 0x80),
+        ),
+    ),
 )
 
 PROFIL_HEM_7361T = GeraeteProfil(
@@ -67,11 +105,13 @@ PROFIL_HEM_7361T = GeraeteProfil(
     service_uuid=OMRON_LEGACY_SERVICE,
     rx_uuids=tuple(LEGACY_RX_UUIDS),
     tx_uuids=tuple(LEGACY_TX_UUIDS),
-    unlock_uuid=LEGACY_UNLOCK_UUID,
-    requires_unlock=True,
+    unlock_uuid=UNLOCK_UUID,
+    unlock_mode="legacy",
     os_bonding_only=False,
     user_start_addresses=(0x0098, 0x06D8),
     records_per_user=(100, 100),
+    block_size=0x10,
+    pairing_commit=None,
 )
 
 PROFILE_NACH_NAME = {
@@ -140,6 +180,44 @@ def _xor_crc(buf: bytes) -> int:
     return crc
 
 
+def build_clock_block(tail: bytes, now: datetime.datetime, size: int = 16) -> bytes:
+    """Stempelt den Uhrzeit-Spiegelblock mit der aktuellen Ortszeit und Prüfsumme."""
+    if len(tail) < size or size < 16:
+        raise ValueError(f"Ungültiger Uhrzeitblock (Länge {len(tail)} < {size})")
+    block = bytearray(tail[:size])
+    checksum_at = size - 2
+    block[4] |= 1
+    block[8:14] = bytes(
+        (now.year - 2000, now.month, now.day, now.hour, now.minute, now.second)
+    )
+    block[checksum_at] = sum(block[:checksum_at]) & 0xFF
+    return bytes(block)
+
+
+def build_registration_head(head: bytes, cfg: PairingCommitConfig, step_slot: bool = True) -> bytes:
+    """
+    Erzeugt den Settings-Spiegelblock für 0x0054:
+      - setzt alle Unread-Counter im Index-Bereich zurück
+      - zählt bei step_slot=True den Transferzähler im Benutzer-Slot (+4, u32 LE) hoch
+        und berechnet die additive Prüfsumme (slot_size - 2) neu.
+    """
+    head_size = cfg.slot_offset + cfg.slot_size
+    if len(head) < head_size:
+        raise ValueError(f"Settings-Bereich zu kurz ({len(head)} < {head_size})")
+    block = bytearray(head[:head_size])
+    for offset, width, idle in cfg.unread_clears:
+        block[offset : offset + width] = idle.to_bytes(width, "little")
+
+    slot = cfg.slot_offset
+    slot_size = cfg.slot_size
+    if step_slot and block[slot : slot + 2] != b"\xff\xff":
+        count_at = slot + 4
+        count = int.from_bytes(block[count_at : count_at + 4], "little")
+        block[count_at : count_at + 4] = ((count + 1) & 0xFFFFFFFF).to_bytes(4, "little")
+        block[slot + slot_size - 2] = sum(block[slot : slot + slot_size - 2]) & 0xFF
+    return bytes(block)
+
+
 class _OmronTransport:
     def __init__(self, client: BleakClient, profil: GeraeteProfil):
         self.client = client
@@ -152,6 +230,7 @@ class _OmronTransport:
         self.rx_addr: Optional[bytes] = None
         self.rx_data: Optional[bytes] = None
         self._notify_active = False
+        self._unlock_notify_active = False
         self._unlock_event = asyncio.Event()
         self._unlock_data: Optional[bytes] = None
 
@@ -213,14 +292,19 @@ class _OmronTransport:
         self._notify_active = True
 
     async def disable_notify(self):
-        if not self._notify_active:
-            return
-        for uuid in self.profil.rx_uuids:
+        if self._notify_active:
+            for uuid in self.profil.rx_uuids:
+                try:
+                    await self.client.stop_notify(uuid)
+                except Exception:
+                    pass
+            self._notify_active = False
+        if self._unlock_notify_active and self.profil.unlock_uuid:
             try:
-                await self.client.stop_notify(uuid)
+                await self.client.stop_notify(self.profil.unlock_uuid)
             except Exception:
                 pass
-        self._notify_active = False
+            self._unlock_notify_active = False
 
     async def _send_and_wait(
         self,
@@ -260,8 +344,43 @@ class _OmronTransport:
                 log.info("  … warte auf Antwort vom X7 (Versuch %d/%d)", attempt, retries)
         raise TimeoutError("Omron-Gerät antwortet nicht (keine RX-Antwort erhalten)")
 
+    async def token_unlock(self):
+        """WLD3.0 Token-Handshake (0x11 + 4 Nonce-Bytes + 15×0x00 → 0x91 0x00 + Echo) auf b305b680."""
+        if not self.profil.unlock_uuid:
+            return
+        if self.client.services.get_characteristic(self.profil.unlock_uuid) is None:
+            return
+        # Offizielle Reihenfolge: erst RX-Notify, dann Unlock-Notify aktivieren (und abonniert lassen)
+        await self.enable_notify()
+        if not self._unlock_notify_active:
+            await self.client.start_notify(self.profil.unlock_uuid, self._on_unlock)
+            self._unlock_notify_active = True
+            await asyncio.sleep(0.15)
+
+        token = secrets.token_bytes(4)
+        pkt = b"\x11" + token + b"\x00" * 15
+        for use_resp in (False, True):
+            self._unlock_event.clear()
+            try:
+                await self.client.write_gatt_char(self.profil.unlock_uuid, pkt, response=use_resp)
+                await asyncio.wait_for(self._unlock_event.wait(), timeout=3.0)
+                resp = self._unlock_data or b""
+                if len(resp) >= 6 and resp[0] == 0x91 and resp[1] == 0x00 and resp[2:6] == token:
+                    log.info("  ✓ WLD3.0 Token-Handshake bestätigt (0x91)")
+                    return
+                log.debug("Token-Antwort unerwartet: %s", resp.hex())
+                return
+            except asyncio.TimeoutError:
+                if use_resp:
+                    log.debug("Token-Handshake ohne Antwort – fahre fort")
+            except Exception as exc:
+                log.debug("Token-Handshake Hinweis: %s", exc)
+
     async def unlock(self, key: bytes = STANDARD_PAIRING_KEY):
-        if not self.profil.requires_unlock or not self.profil.unlock_uuid:
+        if self.profil.unlock_mode == "token":
+            await self.token_unlock()
+            return
+        if self.profil.unlock_mode != "legacy" or not self.profil.unlock_uuid:
             return
         await self.client.start_notify(self.profil.unlock_uuid, self._on_unlock)
         try:
@@ -288,7 +407,6 @@ class _OmronTransport:
                 await asyncio.wait_for(self._unlock_event.wait(), timeout=5.0)
                 if self._unlock_data and self._unlock_data[:2] == b"\x82\x00":
                     break
-                log.debug("Kopplungsmodus Versuch %d/10: %s", attempt + 1, (self._unlock_data or b"").hex())
                 await asyncio.sleep(1.0)
             else:
                 raise ValueError("Kopplungsmodus am Omron nicht erreicht – blinkt das 'P' im Display?")
@@ -334,16 +452,64 @@ class _OmronTransport:
             raise ValueError(f"Ungültige Leseantwort für Adresse {hex(address)}")
         return self.rx_data or b""
 
-    async def read_range(self, start_address: int, total_bytes: int) -> bytes:
+    async def write_block(self, address: int, data: bytes):
+        cmd = bytearray()
+        cmd += (len(data) + 8).to_bytes(1, "big")
+        cmd += b"\x01\xc0"
+        cmd += address.to_bytes(2, "big")
+        cmd += len(data).to_bytes(1, "big")
+        cmd += data
+        crc = _xor_crc(cmd)
+        cmd += bytes([0x00, crc])
+        await self._send_and_wait(bytes(cmd), timeout=2.5, retries=3)
+        if self.rx_type != b"\x81\xc0" or self.rx_addr != address.to_bytes(2, "big"):
+            raise ValueError(f"Ungültige Schreibantwort für Adresse {hex(address)}: {(self.rx_type or b'').hex()}")
+
+    async def read_range(self, start_address: int, total_bytes: int, block_size: Optional[int] = None) -> bytes:
+        bs = block_size or self.profil.block_size
         out = bytearray()
         addr = start_address
         remaining = total_bytes
         while remaining > 0:
-            chunk = min(remaining, self.profil.block_size)
+            chunk = min(remaining, bs)
             out += await self.read_block(addr, chunk)
             addr += chunk
             remaining -= chunk
         return bytes(out)
+
+    async def commit_settings_mirror(self, is_pairing: bool):
+        """
+        Schreibt den Settings-Spiegel (Index + Benutzer-Slot + Uhrzeit) vor dem
+        080f-Abschluss zurück.
+        Bei HEM-7380T1 (WLD3.0) zwingend nötig, damit das X7:
+          1. die neue Bluetooth-Kopplung dauerhaft im Flash speichert (kein Code 14 mehr!),
+          2. die Unread-Zähler zurücksetzt (hört nach Übertragung sofort auf zu funken!),
+          3. die interne Uhrzeit synchron hält.
+        """
+        cfg = self.profil.pairing_commit
+        if cfg is None:
+            return
+        try:
+            head_raw = await self.read_range(cfg.settings_read_address, cfg.time_sync_start, block_size=0x10)
+            if is_pairing:
+                head_write = build_registration_head(head_raw, cfg, step_slot=True)
+                await self.write_block(cfg.settings_write_address, head_write)
+                log.info("  ✓ Kopplungs-Spiegel geschrieben (0x%04X, %d Bytes)", cfg.settings_write_address, len(head_write))
+            else:
+                # Bei regulärem Abruf nur Index-Region (Unread-Zähler zurücksetzen) spiegeln
+                idx_block = bytearray(head_raw[: cfg.index_size])
+                for offset, width, idle in cfg.unread_clears:
+                    idx_block[offset : offset + width] = idle.to_bytes(width, "little")
+                await self.write_block(cfg.settings_write_address, bytes(idx_block))
+
+            clock_size = cfg.time_sync_end - cfg.time_sync_start
+            clock_read_len = max(clock_size, cfg.index_size)
+            tail_raw = await self.read_range(cfg.settings_read_address + cfg.time_sync_start, clock_read_len, block_size=0x10)
+            clock_write = build_clock_block(tail_raw, datetime.datetime.now(), size=clock_size)
+            await self.write_block(cfg.settings_write_address + cfg.time_sync_start, clock_write)
+            log.info("  ✓ Uhrzeit & Abschluss-Spiegel geschrieben (0x%04X)", cfg.settings_write_address + cfg.time_sync_start)
+        except Exception as exc:
+            log.warning("Settings-Spiegel konnte nicht geschrieben werden (Messwerte sind trotzdem gesichert): %s", exc)
 
 
 async def profil_erkennen(client: BleakClient, hinweis: Optional[str] = None) -> GeraeteProfil:
@@ -367,11 +533,12 @@ async def geraet_koppeln(
     timeout: float = 45.0,
 ) -> Tuple[str, List[Dict]]:
     """
-    Stellt die einmalige Bluetooth-Kopplung her und liest in derselben Verbindung
-    direkt die gespeicherten Messwerte aus.
-
-    Auf macOS löst CoreBluetooth den OS-Kopplungsdialog nur bei einem GATT-Zugriff
-    MIT Antwort (Read oder Write-With-Response) auf ein geschütztes Merkmal aus.
+    Stellt die dauerhafte Bluetooth-Kopplung her:
+      1. Löst auf macOS CoreBluetooth das OS-Bonding über b305b680 aus
+      2. Führt den WLD3.0 Token-Handshake (0x11/0x91) aus
+      3. Liest die gespeicherten Messwerte aus
+      4. Schreibt den Settings-Spiegel (0x0054 + 0x0080), damit das X7 die
+         Kopplung dauerhaft im Flash speichert (Display zeigt OK / Quadrat!)
     """
     client = BleakClient(ziel, timeout=timeout)
     await client.connect()
@@ -379,34 +546,24 @@ async def geraet_koppeln(
         profil = await profil_erkennen(client, modell_hinweis)
         dienste = sorted({s.uuid.lower()[:8] for s in client.services})
         log.info("Erkanntes Modell: %s (Dienste: %s)", profil.modell.upper(), ", ".join(dienste))
-        for svc in client.services:
-            if svc.uuid.lower() == profil.service_uuid:
-                chars_txt = ", ".join(f"{c.uuid[:8]}[{'/'.join(c.properties)}]" for c in svc.characteristics)
-                log.info("Merkmale in %s: %s", svc.uuid[:8], chars_txt)
 
         tx = _OmronTransport(client, profil)
         if not profil.os_bonding_only:
             await tx.pair_legacy()
         else:
-            # Bei macOS CoreBluetooth durch Read-Zugriff auf geschützte Merkmale in 0xFE4A
-            # gezielt ATT Insufficient Authentication → macOS-Kopplungsdialog auslösen.
-            svc = client.services.get_service(profil.service_uuid)
-            if svc:
-                for ch in svc.characteristics:
-                    if "read" in ch.properties:
-                        try:
-                            log.info("Prüfe Kopplungsstatus über Merkmal %s …", ch.uuid[:8])
-                            await client.read_gatt_char(ch.uuid)
-                        except Exception as exc:
-                            log.info("  (Hinweis %s: %s)", ch.uuid[:8], exc)
+            # Auf macOS CoreBluetooth durch Read-Zugriff auf b305b680 gezielt OS-Bonding auslösen
+            if profil.unlock_uuid and client.services.get_characteristic(profil.unlock_uuid):
+                try:
+                    log.info("1/4 Löse macOS-Bluetooth-Kopplung über %s aus …", profil.unlock_uuid[:8])
+                    await client.read_gatt_char(profil.unlock_uuid)
+                except Exception as exc:
+                    log.info("  (Hinweis %s: %s)", profil.unlock_uuid[:8], exc)
+            await tx.unlock()
 
-        log.info("1/3 Starte Datenübertragung …")
-        # Wenn das TX-Merkmal Write-With-Response unterstützt, beim ersten Befehl erzwingen
-        tx_char = client.services.get_characteristic(profil.tx_uuids[0])
-        mit_antwort = bool(tx_char and "write" in tx_char.properties)
-        await tx.start_transmission(timeout=4.0, retries=3, force_response=mit_antwort)
+        log.info("2/4 Starte Datenübertragung …")
+        await tx.start_transmission(timeout=4.0, retries=3)
 
-        log.info("2/3 Lese Messwerte aus dem X7-Speicher …")
+        log.info("3/4 Lese Messwerte aus dem X7-Speicher …")
         ergebnis: List[Dict] = []
         try:
             if benutzer in (1, 2) and benutzer <= len(profil.user_start_addresses):
@@ -428,8 +585,10 @@ async def geraet_koppeln(
                     if rec is not None:
                         rec["user"] = idx + 1
                         ergebnis.append(rec)
+
+            log.info("4/4 Speichere Kopplung dauerhaft im X7 & beende Übertragung …")
+            await tx.commit_settings_mirror(is_pairing=True)
         finally:
-            log.info("3/3 Beende Übertragung …")
             await tx.end_transmission()
     finally:
         try:
@@ -449,8 +608,9 @@ async def messungen_auslesen(
     timeout: float = 20.0,
 ) -> Tuple[str, List[Dict]]:
     """
-    Liest alle gespeicherten Messwerte für den angegebenen Benutzer (1, 2 oder 0 = beide).
-    Gibt (modell_name, liste_von_messungen) chronologisch sortiert zurück.
+    Liest alle gespeicherten Messwerte für den angegebenen Benutzer (1, 2 oder 0 = beide)
+    und setzt anschließend den Unread-Spiegel zurück, damit das X7 die Übertragung als
+    erledigt markiert.
     """
     client = BleakClient(ziel, timeout=timeout)
     await client.connect()
@@ -475,6 +635,8 @@ async def messungen_auslesen(
                     if rec is not None:
                         rec["user"] = idx + 1
                         ergebnis.append(rec)
+
+            await tx.commit_settings_mirror(is_pairing=False)
         finally:
             await tx.end_transmission()
     finally:
