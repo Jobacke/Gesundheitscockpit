@@ -169,7 +169,7 @@ def workflow_bauen(empfaenger_url: str) -> dict:
                 "GroupingIdentifier": g_if_anzahl,
                 "WFControlFlowMode": 0,
                 "WFCondition": 2,  # ist größer als
-                "WFNumberValue": 0,
+                "WFNumberValue": "0",
                 "WFInput": {
                     "Type": "Variable",
                     "Variable": _action_output(u_anzahl, "Wörterbuchwert", coercion="WFNumberContentItem"),
@@ -223,16 +223,19 @@ def workflow_bauen(empfaenger_url: str) -> dict:
             "WFWorkflowActionIdentifier": "is.workflow.actions.getvalueforkey",
             "WFWorkflowActionParameters": {
                 "UUID": u_iso,
-                "WFDictionaryKey": "iso",
+                "WFDictionaryKey": "datum",
                 "WFInput": _repeat_item(),
             },
         },
-        # 7b) ISO-Datum in echtes Datum umwandeln
+        # 7b) Datum (YYYY-MM-DD HH:mm:ss) in echtes Datum umwandeln
         {
-            "WFWorkflowActionIdentifier": "is.workflow.actions.detect.date",
+            "WFWorkflowActionIdentifier": "is.workflow.actions.date",
             "WFWorkflowActionParameters": {
                 "UUID": u_datum,
-                "WFInput": _action_output(u_iso, "iso"),
+                "WFDateActionMode": "Specified Date",
+                "WFDateActionDate": _text_token_string([
+                    {"Type": "ActionOutput", "OutputUUID": u_iso, "OutputName": "datum"},
+                ]),
             },
         },
         # 7c) Blutdruck (Systole + Diastole) in Apple Health protokollieren
@@ -254,7 +257,7 @@ def workflow_bauen(empfaenger_url: str) -> dict:
                 "GroupingIdentifier": g_if_puls,
                 "WFControlFlowMode": 0,
                 "WFCondition": 2,
-                "WFNumberValue": 0,
+                "WFNumberValue": "0",
                 "WFInput": {
                     "Type": "Variable",
                     "Variable": _action_output(u_puls, "puls", coercion="WFNumberContentItem"),
