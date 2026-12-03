@@ -29,7 +29,7 @@ from typing import Dict, List, Optional, Tuple
 
 from bleak import BleakScanner
 
-from geraet import geraet_koppeln, ist_omron_werbung, messungen_auslesen
+from geraet import OMRON_HERSTELLER_ID, geraet_koppeln, ist_omron_werbung, messungen_auslesen
 
 DATEN_DIR = os.path.expanduser("~/.omron-bruecke")
 EINST_PFAD = os.path.join(DATEN_DIR, "einstellungen.json")
@@ -273,6 +273,33 @@ def passt_zu_geraet(dev, adv, ziel_uuid: Optional[str]) -> bool:
     return False
 
 
+def omron_werbe_signatur(adv) -> Optional[str]:
+    """
+    Liest die Omron-Herstellerdaten (Company ID 0x020E) aus der BLE-Werbung als Hex-String.
+    Beim HEM-7380T1 (WLD3.0) enthält dieses Paket Sequenznummer und Datensatzzähler:
+    im Leerlauf bleibt es bitgenau gleich und ändert sich sofort nach jeder neuen Messung.
+    """
+    mfr = getattr(adv, "manufacturer_data", None) or {}
+    daten = mfr.get(OMRON_HERSTELLER_ID)
+    if not daten:
+        return None
+    return bytes(daten).hex()
+
+
+def letzte_adv_sig_laden() -> Optional[str]:
+    gesendet = json_laden(GESENDET_PFAD, {"keys": [], "letzterSync": None})
+    sig = gesendet.get("letzteAdvSig")
+    return str(sig) if sig else None
+
+
+def letzte_adv_sig_speichern(sig: str):
+    gesendet = json_laden(GESENDET_PFAD, {"keys": [], "letzterSync": None})
+    if gesendet.get("letzteAdvSig") == sig:
+        return
+    gesendet["letzteAdvSig"] = sig
+    json_speichern(GESENDET_PFAD, gesendet)
+
+
 async def auf_geraet_warten(ziel_uuid: Optional[str], timeout_sek: float):
     """Wartet per BLE-Scan auf das Omron X7 und gibt (BLEDevice, name) zurück."""
     gefunden = asyncio.Event()
@@ -405,6 +432,10 @@ async def befehl_daemon(args):
     letzter_abruf = 0.0
     letzter_cooldown = COOLDOWN_OK_SEK
     letzter_queue_check = 0.0
+    letzte_adv_sig = letzte_adv_sig_laden()
+    hat_herstellerdaten = bool(letzte_adv_sig) or (str(einst.get("modell") or "").lower() == "hem-7380t")
+    if letzte_adv_sig:
+        log.info("Batterieschutz aktiv – verbinde erst bei neuem X7-Status (aktuell %s).", letzte_adv_sig)
 
     while not stop_event.is_set():
         einst = einstellungen_laden()
@@ -415,18 +446,35 @@ async def befehl_daemon(args):
 
         ziel_uuid = einst.get("geraet")
         gefunden_event = asyncio.Event()
-        treffer = {"dev": None, "name": ""}
+        treffer = {"dev": None, "name": "", "sig": None}
 
         def cb(dev, adv):
+            nonlocal hat_herstellerdaten
             if gefunden_event.is_set():
                 return
             if time.monotonic() - letzter_abruf < letzter_cooldown:
                 return
             name = adv.local_name or dev.name or ""
-            if passt_zu_geraet(dev, adv, ziel_uuid):
+            if not passt_zu_geraet(dev, adv, ziel_uuid):
+                return
+            sig = omron_werbe_signatur(adv)
+            if sig:
+                hat_herstellerdaten = True
+                if sig == letzte_adv_sig:
+                    return
                 treffer["dev"] = dev
                 treffer["name"] = name
+                treffer["sig"] = sig
                 gefunden_event.set()
+                return
+            # Gerät sendet 0x020E-Statuspakete (z. B. X7 HEM-7380T1): statische iBeacon- (0x004C)
+            # und leere Scan-Response-Pakete ignorieren, um Dauer-Verbindungen zu verhindern.
+            if hat_herstellerdaten:
+                return
+            treffer["dev"] = dev
+            treffer["name"] = name
+            treffer["sig"] = None
+            gefunden_event.set()
 
         try:
             async with BleakScanner(cb):
@@ -447,7 +495,12 @@ async def befehl_daemon(args):
 
         dev = treffer["dev"]
         name = treffer["name"]
-        log.info("Omron X7 aktiv gesehen (%s) – lese Messwerte aus …", name or dev.address)
+        adv_sig = treffer["sig"]
+        log.info(
+            "Omron X7 meldet Änderung (%s%s) – lese Messwerte aus …",
+            name or dev.address,
+            f", Adv {adv_sig}" if adv_sig else "",
+        )
         # Kurze Pause, damit CoreBluetooth den Scanner sauber beendet hat
         await asyncio.sleep(0.5)
         try:
@@ -466,8 +519,14 @@ async def befehl_daemon(args):
                 einstellungen_speichern(einst)
 
             neu, _ = neue_messungen_verarbeiten(einst, messungen, max_alter_tage=args.tage)
+            if adv_sig:
+                letzte_adv_sig = adv_sig
+                letzte_adv_sig_speichern(adv_sig)
             if neu == 0:
-                log.info("X7 ausgelesen (%d gespeichert), keine neuen Messwerte.", len(messungen))
+                log.info(
+                    "X7 ausgelesen (%d gespeichert), keine neuen Messwerte – Ruhezustand aktiv bis nächste Messung.",
+                    len(messungen),
+                )
             letzter_abruf = time.monotonic()
             letzter_cooldown = COOLDOWN_OK_SEK
         except Exception as exc:
@@ -493,6 +552,7 @@ def befehl_status():
     print(f"  Empfänger-URL:  {url_maskiert}")
     print(f"  Letzter Sync:   {gesendet.get('letzterSync') or 'noch keiner'}")
     print(f"  Übertragen:     {len(gesendet.get('keys', []))} Messwert(e)")
+    print(f"  Batterieschutz: {gesendet.get('letzteAdvSig') or 'lernt beim nächsten Kontakt'}")
     print(f"  Warteschlange:  {len(queue)} ausstehend")
     print(f"  Protokoll:      {LOG_PFAD}")
     return 0

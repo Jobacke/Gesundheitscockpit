@@ -16,7 +16,7 @@ const UID = 'Kbhtx1MbgMTJDdtdGyfp3DSfIk03';  // Firebase → Authentication → 
 const TZ = 'Europe/Berlin';
 const MORGEN_BIS_STUNDE = 12;                  // Messungen vor 12 Uhr = morgens, ab 12 Uhr = abends
 const BD_REIHE_MIN = 10;                       // Blutdruck-Einzelwerte innerhalb von 10 Minuten = eine Messreihe (Mittelwert)
-const BD_GLEICH_SEK = 20;                      // gleicher Wert aus zwei Quellen (Health + Mac-Brücke) innerhalb von 20 s = derselbe Messwert
+const BD_GLEICH_SEK = 65;                      // gleicher Wert aus zwei Quellen (Health kürzt Sekunden auf :00) innerhalb von 65 s = derselbe Messwert
 const BD_AUTO_QUELLEN = ['Apple Health', 'Omron X7'];   // automatisch übernommene Tageswerte (werden aktualisiert); „Hand“ bleibt
 const KALENDER = 'Veronika und Johannes';      // Kalender mit dem Dienstplan
 const KALENDER_ID = 'family00451237827764880286@group.calendar.google.com'; // stabile Google-Kalender-ID (bleibt auch bei Umbenennung gleich)
@@ -121,7 +121,7 @@ function verarbeiten_(payload) {
           if (isNum_(e.qty)) (t.hrv = t.hrv || []).push(e.qty);
           break;
         case 'blood_pressure':
-          if (isNum_(e.systolic) && isNum_(e.diastolic)) {
+          if (isNum_(e.systolic) && isNum_(e.diastolic) && e.systolic > 0 && e.diastolic > 0) {
             t.bd.push({ sys: Math.round(e.systolic), dia: Math.round(e.diastolic), zeit: p.zeit, ts: p.ts, tagesmittel: p.zeit === '00:00',
               quelle: String(e.source || 'Apple Health') });
           }
