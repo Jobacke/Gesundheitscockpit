@@ -87,6 +87,6 @@ sh ~/Gesundheitscockpit/omron-bruecke/dienst.sh neustart  # Hintergrunddienst ne
 sh ~/Gesundheitscockpit/omron-bruecke/dienst.sh stop      # Hintergrunddienst anhalten
 ```
 
-- **Mac war beim Messen aus / unterwegs gemessen?** Kein Problem: Das X7 speichert bis zu 100 Messungen intern. Bei der nächsten Messung in Mac-Reichweite (oder kurzem Druck auf die Bluetooth-Taste am X7) überträgt die Brücke alle verpassten Messungen der letzten 14 Tage automatisch nach.
+- **Mac war beim Messen aus / unterwegs gemessen?** Kein Problem: Das X7 speichert bis zu 100 Messungen intern. Bei der nächsten Messung in Mac-Reichweite (oder kurzem Druck auf die Bluetooth-Taste am X7) überträgt die Brücke alle verpassten Messungen der letzten 90 Tage (also den kompletten X7-Speicher) automatisch nach.
 - **Kein WLAN beim Messen?** Die Brücke legt die Werte in `~/.omron-bruecke/warteschlange.json` ab und liefert sie jede Minute automatisch nach, sobald das Netz wieder da ist.
 - **Kurzbefehl später neu erzeugen:** `python3 ~/Gesundheitscockpit/kurzbefehle/blutdruck_kurzbefehl_bauen.py`

@@ -149,8 +149,13 @@ case "${1:-status}" in
   neustart)
     launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
     pkill -f "$APP_BIN" 2>/dev/null || true
-    sleep 1
-    app_bauen
+    for _ in 1 2 3 4 5 6 7 8; do
+      launchctl print "gui/$UID_NUM/$LABEL" >/dev/null 2>&1 || break
+      sleep 1
+    done
+    if [ ! -x "$APP_BIN" ] || [ "$ORDNER/launcher.c" -nt "$APP_BIN" ]; then
+      app_bauen
+    fi
     plist_schreiben
     launchctl bootstrap "gui/$UID_NUM" "$PLIST"
     echo "✓ Hintergrunddienst $LABEL neu gestartet."

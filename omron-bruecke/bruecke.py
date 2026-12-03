@@ -37,8 +37,13 @@ GESENDET_PFAD = os.path.join(DATEN_DIR, "gesendet.json")
 QUEUE_PFAD = os.path.join(DATEN_DIR, "warteschlange.json")
 LOG_PFAD = os.path.join(DATEN_DIR, "daemon.log")
 
-STANDARD_MAX_ALTER_TAGE = 14
-COOLDOWN_OK_SEK = 25
+STANDARD_MAX_ALTER_TAGE = 90
+SCAN_DAUER_SEK = 6.0
+SCAN_PAUSE_SEK = 10.0
+SCAN_IO_TIMEOUT_SEK = 10.0
+AUSLESE_TIMEOUT_SEK = 60.0
+MAX_SCAN_FEHLER = 5
+COOLDOWN_OK_SEK = 10
 COOLDOWN_FEHLER_SEK = 15
 QUEUE_INTERVALL_SEK = 60
 QUELLE_NAME = "Omron X7 (Mac-Brücke)"
@@ -264,11 +269,13 @@ def neue_messungen_verarbeiten(einst: Dict, roh_messungen: List[Dict], max_alter
         return len(neu), 0
 
 
-def passt_zu_geraet(dev, adv, ziel_uuid: Optional[str]) -> bool:
+def passt_zu_geraet(dev, adv, ziel_uuid: Optional[str], ziel_name: Optional[str] = None) -> bool:
     if ziel_uuid and dev.address.upper() == ziel_uuid.upper():
         return True
     name = adv.local_name or dev.name or ""
-    if not ziel_uuid and ist_omron_werbung(name, adv):
+    if ziel_name and name and name.upper() == ziel_name.upper():
+        return True
+    if not ziel_uuid and not ziel_name and ist_omron_werbung(name, adv):
         return True
     return False
 
@@ -412,6 +419,102 @@ async def befehl_sync(args):
     return 0
 
 
+async def kurz_scannen(
+    ziel_uuid: Optional[str],
+    ziel_name: Optional[str],
+    dauer_sek: float,
+    letzte_adv_sig: Optional[str],
+    hat_herstellerdaten: bool,
+    stop_event: asyncio.Event,
+    nur_sig: bool = False,
+) -> Tuple[Dict, bool]:
+    """
+    Führt einen frischen, zeitlich begrenzten BLE-Scan aus.
+
+    Wichtig unter macOS (CoreBluetooth):
+    1. bleak nutzt scanForPeripheralsWithServices(options=None) → AllowDuplicates=NO.
+       In einem offenen Dauer-Scan meldet macOS geänderte 0x020E-Werbedaten nach dem
+       ersten Treffer nicht erneut. Ein frischer Scan je Zyklus umgeht das vollständig.
+    2. Nach Ruhezustand/DarkWake friert ein dauerhaft offener CoreBluetooth-Scan oft
+       still ein. Frische Kurz-Scans + Start/Stop-Timeouts stellen den Betrieb sofort
+       wieder her.
+    """
+    gefunden_event = asyncio.Event()
+    treffer: Dict = {"dev": None, "name": "", "sig": None}
+
+    def cb(dev, adv):
+        nonlocal hat_herstellerdaten
+        if gefunden_event.is_set():
+            return
+        name = adv.local_name or dev.name or ""
+        if not passt_zu_geraet(dev, adv, ziel_uuid, ziel_name):
+            return
+        sig = omron_werbe_signatur(adv)
+        if nur_sig:
+            if sig:
+                treffer["dev"] = dev
+                treffer["name"] = name
+                treffer["sig"] = sig
+                gefunden_event.set()
+            return
+        if sig:
+            hat_herstellerdaten = True
+            if sig == letzte_adv_sig:
+                return
+            treffer["dev"] = dev
+            treffer["name"] = name
+            treffer["sig"] = sig
+            gefunden_event.set()
+            return
+        # Gerät sendet 0x020E-Statuspakete (z. B. X7 HEM-7380T1): statische iBeacon- (0x004C)
+        # und leere Scan-Response-Pakete ignorieren, um Dauer-Verbindungen zu verhindern.
+        if hat_herstellerdaten:
+            return
+        treffer["dev"] = dev
+        treffer["name"] = name
+        treffer["sig"] = None
+        gefunden_event.set()
+
+    scanner = BleakScanner(cb)
+    gestartet = False
+    try:
+        await asyncio.wait_for(scanner.start(), timeout=SCAN_IO_TIMEOUT_SEK)
+        gestartet = True
+        t_gefunden = asyncio.create_task(gefunden_event.wait())
+        t_stop = asyncio.create_task(stop_event.wait())
+        try:
+            _, pending = await asyncio.wait(
+                (t_gefunden, t_stop),
+                timeout=dauer_sek,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        finally:
+            for t in (t_gefunden, t_stop):
+                if not t.done():
+                    t.cancel()
+    finally:
+        if gestartet:
+            try:
+                await asyncio.wait_for(scanner.stop(), timeout=SCAN_IO_TIMEOUT_SEK)
+            except Exception as exc:
+                log.debug("Scanner-Stopp Hinweis: %s", exc)
+
+    return treffer, hat_herstellerdaten
+
+
+async def pause_mit_stopp(sekunden: float, stop_event: asyncio.Event):
+    if sekunden <= 0 or stop_event.is_set():
+        return
+    try:
+        await asyncio.wait_for(stop_event.wait(), timeout=sekunden)
+    except asyncio.TimeoutError:
+        pass
+
+
 async def befehl_daemon(args):
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -423,15 +526,20 @@ async def befehl_daemon(args):
 
     einst = einstellungen_laden()
     log.info(
-        "Omron-Mac-Brücke gestartet (Gerät: %s, Benutzer: %s, Modell: %s)",
+        "Omron-Mac-Brücke gestartet (Gerät: %s, Benutzer: %s, Modell: %s, Zyklus: %.0fs Scan / %.0fs Pause)",
         einst.get("geraetName") or einst.get("geraet") or "beliebiges Omron",
         einst.get("benutzer", 1),
         einst.get("modell") or "Auto",
+        SCAN_DAUER_SEK,
+        SCAN_PAUSE_SEK,
     )
 
     letzter_abruf = 0.0
-    letzter_cooldown = COOLDOWN_OK_SEK
+    letzter_cooldown = 0.0
     letzter_queue_check = 0.0
+    letzte_wandzeit = time.time()
+    letzte_mono = time.monotonic()
+    scan_fehler = 0
     letzte_adv_sig = letzte_adv_sig_laden()
     hat_herstellerdaten = bool(letzte_adv_sig) or (str(einst.get("modell") or "").lower() == "hem-7380t")
     if letzte_adv_sig:
@@ -439,58 +547,61 @@ async def befehl_daemon(args):
 
     while not stop_event.is_set():
         einst = einstellungen_laden()
-        jetzt = time.monotonic()
-        if jetzt - letzter_queue_check >= QUEUE_INTERVALL_SEK:
+        jetzt_mono = time.monotonic()
+        jetzt_wand = time.time()
+        sleep_drift = (jetzt_wand - letzte_wandzeit) - (jetzt_mono - letzte_mono)
+        letzte_wandzeit = jetzt_wand
+        letzte_mono = jetzt_mono
+        if sleep_drift > 20.0:
+            log.info("Mac aus Ruhezustand erwacht (Pause %.0f s) – starte frischen Bluetooth-Scan.", sleep_drift)
+            letzter_cooldown = 0.0
             warteschlange_absenden(einst)
-            letzter_queue_check = jetzt
+            letzter_queue_check = jetzt_mono
+        elif jetzt_mono - letzter_queue_check >= QUEUE_INTERVALL_SEK:
+            warteschlange_absenden(einst)
+            letzter_queue_check = jetzt_mono
+
+        rest_cooldown = letzter_cooldown - (time.monotonic() - letzter_abruf)
+        if rest_cooldown > 0:
+            await pause_mit_stopp(rest_cooldown, stop_event)
+            if stop_event.is_set():
+                break
 
         ziel_uuid = einst.get("geraet")
-        gefunden_event = asyncio.Event()
-        treffer = {"dev": None, "name": "", "sig": None}
-
-        def cb(dev, adv):
-            nonlocal hat_herstellerdaten
-            if gefunden_event.is_set():
-                return
-            if time.monotonic() - letzter_abruf < letzter_cooldown:
-                return
-            name = adv.local_name or dev.name or ""
-            if not passt_zu_geraet(dev, adv, ziel_uuid):
-                return
-            sig = omron_werbe_signatur(adv)
-            if sig:
-                hat_herstellerdaten = True
-                if sig == letzte_adv_sig:
-                    return
-                treffer["dev"] = dev
-                treffer["name"] = name
-                treffer["sig"] = sig
-                gefunden_event.set()
-                return
-            # Gerät sendet 0x020E-Statuspakete (z. B. X7 HEM-7380T1): statische iBeacon- (0x004C)
-            # und leere Scan-Response-Pakete ignorieren, um Dauer-Verbindungen zu verhindern.
-            if hat_herstellerdaten:
-                return
-            treffer["dev"] = dev
-            treffer["name"] = name
-            treffer["sig"] = None
-            gefunden_event.set()
-
+        ziel_name = einst.get("geraetName")
         try:
-            async with BleakScanner(cb):
-                while not stop_event.is_set() and not gefunden_event.is_set():
-                    try:
-                        await asyncio.wait_for(gefunden_event.wait(), timeout=15.0)
-                    except asyncio.TimeoutError:
-                        if time.monotonic() - letzter_queue_check >= QUEUE_INTERVALL_SEK:
-                            warteschlange_absenden(einstellungen_laden())
-                            letzter_queue_check = time.monotonic()
+            treffer, hat_herstellerdaten = await kurz_scannen(
+                ziel_uuid=ziel_uuid,
+                ziel_name=ziel_name,
+                dauer_sek=SCAN_DAUER_SEK,
+                letzte_adv_sig=letzte_adv_sig,
+                hat_herstellerdaten=hat_herstellerdaten,
+                stop_event=stop_event,
+                nur_sig=False,
+            )
+            scan_fehler = 0
         except Exception as exc:
-            log.warning("Bluetooth-Scan unterbrochen (z. B. Ruhezustand) – Neustart in 5 s: %s", exc)
-            await asyncio.sleep(5.0)
+            scan_fehler += 1
+            log.warning(
+                "Bluetooth-Scan unterbrochen (%d/%d, z. B. Ruhezustand) – Neustart in 5 s: %s",
+                scan_fehler,
+                MAX_SCAN_FEHLER,
+                exc,
+            )
+            if scan_fehler >= MAX_SCAN_FEHLER:
+                log.error(
+                    "Bluetooth-Scan %d× in Folge fehlgeschlagen – beende Prozess für sauberen launchd-Neustart.",
+                    scan_fehler,
+                )
+                return 1
+            await pause_mit_stopp(5.0, stop_event)
             continue
 
-        if stop_event.is_set() or treffer["dev"] is None:
+        if stop_event.is_set():
+            break
+
+        if treffer["dev"] is None:
+            await pause_mit_stopp(SCAN_PAUSE_SEK, stop_event)
             continue
 
         dev = treffer["dev"]
@@ -502,16 +613,19 @@ async def befehl_daemon(args):
             f", Adv {adv_sig}" if adv_sig else "",
         )
         # Kurze Pause, damit CoreBluetooth den Scanner sauber beendet hat
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.4)
         try:
             benutzer = int(einst.get("benutzer", 1))
-            modell, messungen = await messungen_auslesen(
-                dev,
-                benutzer=benutzer,
-                modell_hinweis=einst.get("modell"),
-                timeout=20.0,
+            modell, messungen = await asyncio.wait_for(
+                messungen_auslesen(
+                    dev,
+                    benutzer=benutzer,
+                    modell_hinweis=einst.get("modell"),
+                    timeout=20.0,
+                ),
+                timeout=AUSLESE_TIMEOUT_SEK,
             )
-            if einst.get("modell") != modell or not einst.get("geraet"):
+            if einst.get("modell") != modell or einst.get("geraet") != dev.address:
                 einst["modell"] = modell
                 einst["geraet"] = dev.address
                 if name:
@@ -520,8 +634,28 @@ async def befehl_daemon(args):
 
             neu, _ = neue_messungen_verarbeiten(einst, messungen, max_alter_tage=args.tage)
             if adv_sig:
-                letzte_adv_sig = adv_sig
-                letzte_adv_sig_speichern(adv_sig)
+                # Nach commit_settings_mirror setzt das X7 das Unread-Bit (z. B. 0x41 → 0x01) zurück.
+                # Kurz passiv schnüffeln, um direkt die neue Ruhe-Signatur zu lernen (kein 2. Connect).
+                gesetzte_sig = adv_sig
+                await pause_mit_stopp(1.5, stop_event)
+                if not stop_event.is_set():
+                    try:
+                        nach_treffer, _ = await kurz_scannen(
+                            ziel_uuid=dev.address,
+                            ziel_name=name or ziel_name,
+                            dauer_sek=4.0,
+                            letzte_adv_sig=None,
+                            hat_herstellerdaten=True,
+                            stop_event=stop_event,
+                            nur_sig=True,
+                        )
+                        if nach_treffer.get("sig"):
+                            gesetzte_sig = nach_treffer["sig"]
+                    except Exception as exc:
+                        log.debug("Nach-Sync-Signatur-Check Hinweis: %s", exc)
+                letzte_adv_sig = gesetzte_sig
+                letzte_adv_sig_speichern(gesetzte_sig)
+                log.info("  ✓ Ruhe-Signatur gespeichert (%s) – warte auf nächste Messung.", gesetzte_sig)
             if neu == 0:
                 log.info(
                     "X7 ausgelesen (%d gespeichert), keine neuen Messwerte – Ruhezustand aktiv bis nächste Messung.",
