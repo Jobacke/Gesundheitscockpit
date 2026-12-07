@@ -62,10 +62,20 @@ h2 { font-size: 15px; }
 
 /* Layout */
 .app { height: 100%; display: flex; flex-direction: column; }
+.app-topbar {
+  flex: none;
+  display: flex; align-items: center; justify-content: space-between;
+  padding: calc(6px + var(--safe-top)) max(14px, calc((100% - 592px) / 2)) 6px;
+  border-bottom: 1px solid var(--line);
+  background: rgba(10, 19, 34, .85);
+  backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+}
+.app-topbar-brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.app-topbar-title { font-size: 14px; font-weight: 700; letter-spacing: -.01em; color: var(--text); white-space: nowrap; }
 .view {
   flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
-  padding: calc(6px + var(--safe-top)) max(14px, calc((100% - 592px) / 2)) calc(66px + var(--safe-bottom));
+  padding: 10px max(14px, calc((100% - 592px) / 2)) calc(66px + var(--safe-bottom));
   outline: none;
 }
 .view::-webkit-scrollbar { display: none; width: 0; height: 0; }
@@ -92,10 +102,9 @@ h2 { font-size: 15px; }
 .tabbar button.active { color: var(--gold); background: rgba(244, 183, 64, .1); }
 .tabbar button.active svg path:first-child { fill: rgba(244, 183, 64, .2); }
 .app-version {
-  position: absolute; top: -8px; right: 16px;
-  font: 600 9px/15px var(--num); letter-spacing: .03em; color: var(--faint);
-  background: var(--ink-2); border: 1px solid var(--line); border-radius: 8px; padding: 0 6px;
-  pointer-events: none;
+  font: 700 11px/1.3 var(--num); letter-spacing: .02em; color: var(--muted, var(--faint));
+  background: rgba(255, 255, 255, .07); border: 1px solid var(--line); border-radius: 999px; padding: 2px 8px;
+  cursor: pointer; pointer-events: auto; white-space: nowrap;
 }
 
 /* Karten */

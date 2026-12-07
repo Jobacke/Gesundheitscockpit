@@ -2,7 +2,7 @@ import { firebaseConfig } from './firebase-config.js';
 import { createStore } from './store.js';
 import { berichtErstellen } from './bericht.js';
 
-const VERSION = '2.0.15';
+const VERSION = '2.0.16';
 const REQUIRE_PASSWORD_KEY = 'gc_require_password';
 const AUTO_AUTH_KEY = 'gc_auto_auth_v1';
 
@@ -245,7 +245,7 @@ async function boot() {
   }
   if (state.store.mode === 'demo') $('#demo-banner').hidden = false;
   const appVerEl = $('#app-version');
-  appVerEl.textContent = 'Version ' + VERSION;
+  appVerEl.textContent = 'v' + VERSION;
   appVerEl.style.cursor = 'pointer';
   appVerEl.title = 'Tippen zum Prüfen & Laden neuer Versionen';
   appVerEl.addEventListener('click', checkUpdateManual);
