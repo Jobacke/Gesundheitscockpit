@@ -2,7 +2,7 @@ import { firebaseConfig } from './firebase-config.js';
 import { createStore } from './store.js';
 import { berichtErstellen } from './bericht.js';
 
-const VERSION = '2.0.14';
+const VERSION = '2.0.15';
 const REQUIRE_PASSWORD_KEY = 'gc_require_password';
 const AUTO_AUTH_KEY = 'gc_auto_auth_v1';
 
@@ -177,6 +177,44 @@ function startUpdateCheck() {
   window.addEventListener('focus', check);
   setInterval(check, 10 * 60 * 1000);
 }
+async function applyUpdateNow(neu) {
+  try { const regs = await navigator.serviceWorker?.getRegistrations?.(); for (const g of (regs || [])) await g.update(); } catch { /* egal */ }
+  try { const ks = await caches.keys(); await Promise.all(ks.map((k) => caches.delete(k))); } catch { /* egal */ }
+  location.replace(location.pathname + '?v=' + encodeURIComponent(neu || String(Date.now())) + location.hash);
+}
+async function checkUpdateManual() {
+  const el = $('#app-version');
+  const orig = el ? el.textContent : '';
+  try {
+    let remote = '';
+    try {
+      const vr = await fetch('version.json?t=' + Date.now(), { cache: 'no-store' });
+      if (vr.ok) {
+        const vd = await vr.json();
+        if (vd && vd.version) remote = String(vd.version).trim();
+      }
+    } catch { /* fallback to app.js */ }
+    if (!remote) {
+      const r = await fetch('js/app.js?t=' + Date.now(), { cache: 'no-store' });
+      if (r.ok) {
+        const m = (await r.text()).match(/const VERSION = '([^']+)'/);
+        if (m) remote = m[1];
+      }
+    }
+    if (remote && isNewer(remote, VERSION)) {
+      if (el) el.textContent = `Lade v${remote}…`;
+      setTimeout(() => applyUpdateNow(remote), 400);
+    } else if (el) {
+      el.textContent = `✓ v${VERSION} aktuell`;
+      setTimeout(() => { el.textContent = orig; }, 1800);
+    }
+  } catch {
+    if (el) {
+      el.textContent = 'Offline';
+      setTimeout(() => { el.textContent = orig; }, 1800);
+    }
+  }
+}
 function showUpdateBanner(neu) {
   if ($('#update-banner')) return;
   const b = document.createElement('div');
@@ -186,9 +224,7 @@ function showUpdateBanner(neu) {
   b.innerHTML = `<span>Neue Version ${neu} verfügbar</span><button type="button">↻ Neu laden</button>`;
   b.querySelector('button').onclick = async () => {
     b.querySelector('button').disabled = true;
-    try { const regs = await navigator.serviceWorker?.getRegistrations?.(); for (const g of (regs || [])) await g.update(); } catch { /* egal */ }
-    try { const ks = await caches.keys(); await Promise.all(ks.map((k) => caches.delete(k))); } catch { /* egal */ }
-    location.replace(location.pathname + '?v=' + encodeURIComponent(neu) + location.hash);
+    await applyUpdateNow(neu);
   };
   document.body.appendChild(b);
 }
@@ -208,7 +244,11 @@ async function boot() {
     return;
   }
   if (state.store.mode === 'demo') $('#demo-banner').hidden = false;
-  $('#app-version').textContent = 'Version ' + VERSION;
+  const appVerEl = $('#app-version');
+  appVerEl.textContent = 'Version ' + VERSION;
+  appVerEl.style.cursor = 'pointer';
+  appVerEl.title = 'Tippen zum Prüfen & Laden neuer Versionen';
+  appVerEl.addEventListener('click', checkUpdateManual);
 
   bindLogin();
   bindTabs();
